@@ -465,8 +465,13 @@ class TestSafeAreaNativa(Base):
         self.assertIn('SafeAreaProvider', APP)
 
     def test_cubre_los_cuatro_bordes(self):
+        """Los cuatro bordes son el comportamiento por omision, asi que se
+        omite `edges`: node_modules tiene la 4.8.2 y package.json declara la
+        ~5.6.2, y no se puede verificar aqui si ese formato cambio."""
         i = APP.index('<SafeAreaView')
-        self.assertIn("edges={['top', 'bottom', 'left', 'right']}", APP[i:i + 200])
+        self.assertNotIn('edges={', APP[i:i + 200],
+                         'depender de una API no verificada')
+        self.assertIn('styles.container', APP[i:i + 200])
 
     def test_la_dependencia_existe(self):
         import json as _j

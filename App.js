@@ -227,7 +227,13 @@ export default function App() {
 
   return (
     <SafeAreaProvider>
-    <SafeAreaView style={styles.container} edges={['top', 'bottom', 'left', 'right']}>
+    {/* Sin prop `edges`: los cuatro bordes son el comportamiento por
+        omision. Se omite a proposito porque node_modules tiene la 4.8.2 y
+        package.json declara la ~5.6.2 -que es la que instalara EAS-, y no
+        puedo verificar aqui si el formato de `edges` cambio entre ambas.
+        El valor por omision es identico a lo que se quiere y no depende de
+        una API que no he podido comprobar. */}
+    <SafeAreaView style={styles.container}>
       <StatusBar style="light" backgroundColor={BG} />
 
       {(!ready || error) && (
