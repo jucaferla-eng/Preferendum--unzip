@@ -129,11 +129,57 @@ html,body{height:100%;background:#0a0d14;background:var(--bg);color:#f0f4ff;colo
   padding-right:calc(16px + env(safe-area-inset-right, 0px));
   display:flex;align-items:center;justify-content:space-between;gap:10px;
   position:sticky;top:0;z-index:100;backdrop-filter:blur(10px);box-shadow:0 1px 0 #e8e4dc;}
-/* PUNTO 5 — el nombre largo empujaba el resto fuera de la pantalla. Que se
-   recorte con puntos suspensivos en vez de desbordar. */
-.topbar-user{min-width:0;}
+/* ══════════════════════════════════════════════════════════════
+   PUNTO 3 — LA CABECERA
+   ══════════════════════════════════════════════════════════════
+   En un telefono tenia que caber «← Inicio», la marca, el selector de
+   idioma, un nombre completo y «Salir» en una sola fila de 360 px. No
+   cabia: los elementos se montaban unos sobre otros.
+
+   Dos filas en pantallas estrechas, una sola cuando hay sitio. Cada
+   elemento con su espacio, nada superpuesto, y el nombre recortado con
+   puntos suspensivos en vez de empujar al resto fuera. */
+.topbar{flex-wrap:wrap;row-gap:6px;}
+.topbar-user{min-width:0;display:flex;align-items:center;gap:10px;flex-wrap:nowrap;}
 .topbar-user #user-name-display{overflow:hidden;text-overflow:ellipsis;
-  white-space:nowrap;max-width:38vw;display:inline-block;vertical-align:middle;}
+  white-space:nowrap;max-width:34vw;display:inline-block;vertical-align:middle;}
+.topbar-brand{white-space:nowrap;}
+/* El selector de idioma, compacto y sin empujar nada. */
+#gt-float .goog-te-gadget select,#gt-float select{max-width:112px;}
+@media (max-width:430px){
+  /* La marca y «Inicio» arriba; el usuario y sus controles debajo. Asi
+     ninguno le quita el sitio al otro. */
+  .topbar{align-items:flex-start;}
+  .topbar>div:first-child{flex:1 1 100%;}
+  .topbar-user{flex:1 1 100%;justify-content:flex-end;}
+  .topbar-user #user-name-display{max-width:44vw;font-size:12px;}
+  .topbar-brand{font-size:17px;}
+}
+
+/* ══════════════════════════════════════════════════════════════
+   PUNTO 4 — LA PRESENTACION DE LAS CONSULTAS
+   ══════════════════════════════════════════════════════════════
+   El contexto llegaba como un unico parrafo continuo con cifras,
+   nombres y advertencias mezclados: legible en un monitor, un muro de
+   texto en un telefono. No se cambia NI UNA PALABRA del contenido; se
+   le da aire, medida de linea y jerarquia.
+
+   Los colores y las fuentes son los de siempre: esto corrige la
+   implementacion, no la identidad. */
+.detail-title{line-height:1.22;letter-spacing:-0.01em;}
+.detail-context{line-height:1.72;font-size:15.5px;letter-spacing:.004em;}
+/* Los saltos de linea del texto original se respetan: es lo que separa
+   las cifras de los antecedentes. */
+.detail-context{white-space:pre-line;}
+.detail-card{border-radius:14px;}
+@media (max-width:430px){
+  .detail-title{font-size:23px;}
+  .detail-context{font-size:15px;line-height:1.7;}
+  .detail-card{padding:16px 15px;}
+  /* Botones comodos de pulsar: 48 px es el minimo recomendado. */
+  .btn,.vote-btn,.opt-btn{min-height:48px;}
+  .debate-meta{gap:10px 14px;flex-wrap:wrap;}
+}
 /* PUNTO 5 — nada de desplazamiento horizontal accidental. */
 html,body{max-width:100%;overflow-x:hidden;overscroll-behavior-y:contain;}
 /* PUNTO 1 — el contenido no queda debajo de la barra inferior ni de la
@@ -2555,6 +2601,75 @@ function closeWelcome() {
   localStorage.setItem('pref_seen_welcome', '1');
 }
 
+// ══════════════════════════════════════════════════════════════
+// PUNTO 5 — HISTORIAL DE NAVEGACION INTERNA
+// ══════════════════════════════════════════════════════════════
+// Preferendum navega DENTRO de la misma pagina: mostrar y ocultar
+// secciones, sin cambiar de URL. Para el navegador —y para el WebView de
+// Android— eso es una sola entrada de historial, asi que `canGoBack` es
+// falso y `goBack()` no tiene nada que hacer: el boton Atras cae al
+// comportamiento por omision del sistema y CIERRA la aplicacion.
+//
+// `openDebate` ademas usaba `history.replaceState`, que REEMPLAZA la
+// entrada en vez de apilarla: aun con URL distinta, no quedaba historial.
+//
+// Aqui cada cambio de seccion apila una entrada, y `popstate` la deshace.
+// Con esto funciona el gesto del navegador, el boton fisico de Android y
+// el BackHandler del contenedor, sin recargar nada: la sesion no se toca.
+let _navegandoAtras = false;
+
+function _apilar(vista, datos, url) {
+  // Al volver atras NO se apila: eso crearia un ciclo del que no se sale.
+  if (_navegandoAtras) return;
+  const estado = Object.assign({ prefy: true, vista: vista }, datos || {});
+  try { history.pushState(estado, '', url || location.pathname + location.search); }
+  catch (_) { /* un historial lleno no puede romper la navegacion */ }
+}
+
+function _restaurar(estado) {
+  _navegandoAtras = true;
+  try {
+    const v = (estado && estado.vista) || 'lista';
+    if (v === 'detalle' && estado.id) openDebate(estado.id);
+    else if (v === 'perfil') navTo('profile');
+    else showDebatesList();
+  } finally {
+    // Se libera DESPUES del ciclo actual: openDebate es asincrona y
+    // apilaria al terminar si se liberase antes.
+    setTimeout(() => { _navegandoAtras = false; }, 0);
+  }
+}
+
+// El contenedor Android llama a esto ANTES de retroceder: si hay una
+// pantalla modal abierta, cerrarla es lo que Atras debe hacer primero.
+// Devuelve true si ya se ocupo el portal.
+window.__prefyAtras = function () {
+  const modales = ['face-modal', 'twofa-modal', 'welcome-modal', 'home-selection'];
+  for (const id of modales) {
+    const el = document.getElementById(id);
+    if (el && el.style.display && el.style.display !== 'none') {
+      if (id === 'face-modal' && typeof _closeFaceModal === 'function') _closeFaceModal();
+      else el.style.display = 'none';
+      return true;
+    }
+  }
+  return false;
+};
+
+window.addEventListener('popstate', (e) => {
+  if (e.state && e.state.prefy) { _restaurar(e.state); return; }
+  // Sin estado nuestro: es la entrada con la que se entro. Se deja pasar,
+  // que es el comportamiento normal del sistema en la pantalla principal.
+});
+
+// Entrada raiz, para que siempre haya algo a lo que volver.
+try {
+  if (!history.state || !history.state.prefy) {
+    history.replaceState({ prefy: true, vista: 'lista' }, '',
+                         location.pathname + location.search);
+  }
+} catch (_) {}
+
 function setActiveTab(id) {
   ['tab-comment','tab-debate','tab-vote','tab-results','tab-profile'].forEach(t => {
     const el = document.getElementById(t);
@@ -2607,6 +2722,7 @@ function navTo(tab) {
   if (tab === 'profile') {
     document.getElementById('debates-view').style.display = 'none';
     document.getElementById('debate-detail').style.display = 'none';
+    _apilar('perfil', null, '/voter?perfil=1');
     document.getElementById('profile-view').style.display = 'block';
     document.getElementById('profile-name').textContent = userName;
     document.getElementById('profile-email').textContent = localStorage.getItem('pref_voter_email') || '';
@@ -2824,6 +2940,7 @@ function showDetailView() {
 }
 
 function showDebatesList() {
+  _apilar('lista', null, '/voter');
   document.getElementById('debates-view').style.display = '';
   document.getElementById('debate-detail').style.display = 'none';
   document.getElementById('profile-view').style.display = 'none';
@@ -2922,7 +3039,7 @@ async function openDebate(id) {
   setActiveTab('tab-comment');
   if (window.Prefy) Prefy.setContext('voter.consultation.detail');
   window.scrollTo(0, 0);
-  history.replaceState(null, '', `/voter?debate=${id}`);
+  _apilar('detalle', { id: id }, `/voter?debate=${id}`);
   const content = document.getElementById('detail-content');
   content.innerHTML = '<div class="loading"><span class="spinner"></span></div>';
   selectedOption = null;
