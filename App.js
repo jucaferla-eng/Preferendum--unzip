@@ -1,5 +1,18 @@
 import { StatusBar } from 'expo-status-bar';
-import { SafeAreaView, StyleSheet, ActivityIndicator, View, Text, AppState, Linking, NativeModules, Platform } from 'react-native';
+import { StyleSheet, ActivityIndicator, View, Text, AppState, Linking, NativeModules, Platform, BackHandler } from 'react-native';
+// PUNTO 2 — EL SOLAPAMIENTO CON LA BARRA DE ESTADO, LA CAUSA REAL.
+//
+// `SafeAreaView` de 'react-native' SOLO aplica margenes en iOS: en Android
+// es un View corriente. Por eso la cabecera del portal se dibujaba bajo el
+// reloj y la bateria por mucho CSS que se pusiera — y ademas el WebView de
+// Android no suele reportar env(safe-area-inset-*) distinto de cero, asi
+// que la correccion en CSS sola tampoco bastaba.
+//
+// `react-native-safe-area-context` si funciona en Android y YA estaba en
+// las dependencias: devuelve los insets REALES del sistema -barra de
+// estado, muesca, camara perforada y franja de gestos- y el contenedor los
+// aplica. Nada de valores fijos para un modelo concreto.
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 import { useState, useRef, useEffect } from 'react';
 import * as SecureStore from 'expo-secure-store';
@@ -146,6 +159,20 @@ export default function App() {
   const [error, setError] = useState(false);
   const [nativeLang, setNativeLang] = useState(resolveNativeLanguage(null, getDeviceLanguageTag()));
   const webRef = useRef(null);
+  // PUNTO 4 — el boton y el gesto Atras CERRABAN la aplicacion.
+  //
+  // La causa: no habia ningun manejador. Sin BackHandler, Android aplica
+  // su comportamiento por omision -salir de la actividad-, aunque el
+  // WebView tenga diez pantallas de historial detras. El portal navega
+  // dentro de la misma pagina, asi que todo ese historial vive en el
+  // WebView y Android no lo sabia.
+  //
+  // Aqui se le pregunta al WebView si puede retroceder y, si puede, se
+  // retrocede y se consume el evento. Solo cuando ya no hay nada detras
+  // se deja salir, que es el comportamiento normal del sistema en la
+  // pantalla principal. No se pierde la sesion: el WebView no se recarga,
+  // solo cambia de entrada del historial.
+  const puedeRetroceder = useRef(false);
 
   useEffect(() => {
     // Pick up a language the user explicitly chose on a PRIOR WebView
@@ -170,13 +197,37 @@ export default function App() {
         `);
       }
     });
+    useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const atras = () => {
+      // PUNTO 5 — el portal navega DENTRO de la misma pagina. Desde que
+      // apila entradas con pushState, `canGoBack` se vuelve cierto y
+      // goBack() retrocede de seccion sin recargar: la sesion no se toca.
+      //
+      // Antes se le pregunta al portal, por si hay una pantalla modal
+      // abierta: cerrarla es lo que Atras debe hacer primero.
+      if (webRef.current) {
+        webRef.current.injectJavaScript(
+          'window.__prefyAtras && window.__prefyAtras(); true;');
+      }
+      if (puedeRetroceder.current && webRef.current) {
+        webRef.current.goBack();
+        return true;      // consumido: NO se cierra la aplicacion
+      }
+      return false;       // nada detras: comportamiento normal del sistema
+    };
+    const sub = BackHandler.addEventListener('hardwareBackPress', atras);
     return () => sub.remove();
+  }, []);
+
+  return () => sub.remove();
   }, []);
 
   const strings = NATIVE_STRINGS[nativeLang] || NATIVE_STRINGS[GLOBAL_FALLBACK_LANGUAGE];
 
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaProvider>
+    <SafeAreaView style={styles.container} edges={['top', 'bottom', 'left', 'right']}>
       <StatusBar style="light" backgroundColor={BG} />
 
       {(!ready || error) && (
@@ -209,6 +260,7 @@ export default function App() {
           return true;
         }}
         onPermissionRequest={(e) => e.nativeEvent.request.grant(e.nativeEvent.request.resources)}
+        onNavigationStateChange={(nav) => { puedeRetroceder.current = !!nav.canGoBack; }}
         onLoadEnd={() => { setReady(true); setError(false); }}
         onError={() => setError(true)}
         onHttpError={(e) => {
@@ -235,6 +287,7 @@ export default function App() {
         }}
       />
     </SafeAreaView>
+    </SafeAreaProvider>
   );
 }
 

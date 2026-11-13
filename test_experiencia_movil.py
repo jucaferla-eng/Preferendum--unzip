@@ -27,6 +27,7 @@ import main                                      # noqa: E402
 
 PORTAL = open('voter_portal.html', encoding='utf-8').read()
 APP = open('App.js', encoding='utf-8').read()
+MAIN = open('main.py', encoding='utf-8').read()
 
 
 def _ip():
@@ -192,7 +193,7 @@ class TestBotonAtras(Base):
 
     def test_solo_en_android(self):
         i = APP.index("addEventListener('hardwareBackPress'")
-        self.assertIn("Platform.OS !== 'android'", APP[max(0, i - 700):i])
+        self.assertIn("Platform.OS !== 'android'", APP[max(0, i - 1800):i])
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -206,7 +207,7 @@ class TestPresentacion(Base):
 
     def test_el_nombre_largo_no_desborda_la_cabecera(self):
         self.assertIn('text-overflow:ellipsis', PORTAL)
-        self.assertIn('max-width:38vw', PORTAL)
+        self.assertRegex(PORTAL, r'#user-name-display\{[^}]*max-width:\d+vw')
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -361,6 +362,145 @@ class TestVotoSimuladoSinCamara(Base):
                              json={'option_index': 0, 'vote_chain': [],
                                    'face_token': ''}, headers=cab)
         self.assertEqual(r.status_code, 403, r.text[:200])
+
+
+# ══════════════════════════════════════════════════════════════════
+# PUNTO 6 (segunda ronda) — POR QUE NO APARECIAN LAS CORRECCIONES
+# ══════════════════════════════════════════════════════════════════
+
+class TestLaCacheDelContenedor(Base):
+    """El APK carga la PORTADA, y la portada se servia sin ninguna
+    cabecera de cache: el WebView se quedaba con una copia vieja."""
+
+    def test_la_portada_no_se_cachea(self):
+        r = self.client.get('/', headers=_ip())
+        self.assertEqual(r.status_code, 200)
+        cc = r.headers.get('cache-control', '')
+        self.assertIn('no-store', cc,
+                      'el WebView puede quedarse con una copia vieja')
+
+    def test_el_portal_del_votante_tampoco(self):
+        r = self.client.get('/voter', headers=_ip())
+        self.assertIn('no-store', r.headers.get('cache-control', ''))
+
+    def test_ninguna_pagina_de_la_aplicacion_se_cachea(self):
+        for ruta in ('/', '/voter', '/organizer-panel', '/marketer-portal'):
+            r = self.client.get(ruta, headers=_ip())
+            if r.status_code != 200:
+                continue
+            self.assertIn('no-store', r.headers.get('cache-control', ''),
+                          f'{ruta} se puede cachear')
+
+    def test_el_apk_carga_la_portada_no_el_portal(self):
+        """Por eso la cabecera de cache de la portada era decisiva."""
+        self.assertRegex(APP, r"APP_URL\s*=\s*'https://[^']+/'",
+                         'el contenedor carga la raiz')
+
+
+# ══════════════════════════════════════════════════════════════════
+# PUNTO 5 (segunda ronda) — ATRAS CON NAVEGACION INTERNA
+# ══════════════════════════════════════════════════════════════════
+
+class TestHistorialInterno(Base):
+    """El portal navega dentro de la misma pagina: sin entradas de
+    historial, `canGoBack` es falso y goBack() no hace nada."""
+
+    def test_abrir_una_consulta_APILA_en_vez_de_reemplazar(self):
+        i = PORTAL.index('async function openDebate(')
+        bloque = PORTAL[i:i + 900]
+        self.assertIn("_apilar('detalle'", bloque)
+        self.assertNotIn('history.replaceState(null', bloque,
+                         'replaceState no deja historial')
+
+    def test_volver_a_la_lista_tambien_apila(self):
+        i = PORTAL.index('function showDebatesList()')
+        self.assertIn("_apilar('lista'", PORTAL[i:i + 300])
+
+    def test_el_perfil_tambien(self):
+        self.assertIn("_apilar('perfil'", PORTAL)
+
+    def test_hay_entrada_raiz(self):
+        """Siempre tiene que haber algo a lo que volver."""
+        self.assertIn("history.replaceState({ prefy: true, vista: 'lista' }", PORTAL)
+
+    def test_volver_atras_no_vuelve_a_apilar(self):
+        """Apilar al restaurar crea un ciclo del que no se sale."""
+        self.assertIn('if (_navegandoAtras) return;', PORTAL)
+        i = PORTAL.index('function _restaurar(')
+        self.assertIn('_navegandoAtras = true', PORTAL[i:i + 400])
+
+    def test_se_atiende_popstate(self):
+        self.assertIn("window.addEventListener('popstate'", PORTAL)
+
+    def test_el_portal_cierra_primero_las_pantallas_modales(self):
+        self.assertIn('window.__prefyAtras', PORTAL)
+        self.assertIn("'face-modal'", PORTAL)
+
+    def test_el_contenedor_pregunta_al_portal_antes_de_retroceder(self):
+        self.assertIn('__prefyAtras', APP)
+        i = APP.index('__prefyAtras')
+        j = APP.index('goBack()', i)
+        self.assertGreater(j, i, 'hay que preguntar ANTES de retroceder')
+
+    def test_apilar_no_puede_romper_la_navegacion(self):
+        """Un historial lleno lanza; no puede dejar la pantalla colgada."""
+        i = PORTAL.index('function _apilar(')
+        self.assertIn('catch', PORTAL[i:i + 400])
+
+
+# ══════════════════════════════════════════════════════════════════
+# PUNTO 2 (segunda ronda) — EL CONTENEDOR NATIVO
+# ══════════════════════════════════════════════════════════════════
+
+class TestSafeAreaNativa(Base):
+    """`SafeAreaView` de react-native no aplica nada en Android."""
+
+    def test_no_se_usa_el_SafeAreaView_de_react_native(self):
+        i = APP.index("from 'react-native'")
+        self.assertNotIn('SafeAreaView', APP[:i],
+                         'ese SafeAreaView es un View corriente en Android')
+
+    def test_se_usa_safe_area_context(self):
+        self.assertIn("from 'react-native-safe-area-context'", APP)
+        self.assertIn('SafeAreaProvider', APP)
+
+    def test_cubre_los_cuatro_bordes(self):
+        i = APP.index('<SafeAreaView')
+        self.assertIn("edges={['top', 'bottom', 'left', 'right']}", APP[i:i + 200])
+
+    def test_la_dependencia_existe(self):
+        import json as _j
+        dep = _j.load(open('package.json'))['dependencies']
+        self.assertIn('react-native-safe-area-context', dep)
+
+
+# ══════════════════════════════════════════════════════════════════
+# PUNTOS 3 y 4 — CABECERA Y CONSULTAS
+# ══════════════════════════════════════════════════════════════════
+
+class TestCabeceraYConsultas(Base):
+
+    def test_la_cabecera_se_reparte_en_dos_filas_si_no_cabe(self):
+        i = PORTAL.index('.topbar{flex-wrap:wrap')
+        self.assertIn('row-gap', PORTAL[i:i + 120])
+        self.assertIn('@media (max-width:430px){', PORTAL)
+
+    def test_el_nombre_no_invade_otros_controles(self):
+        self.assertIn('text-overflow:ellipsis', PORTAL)
+        self.assertIn('max-width:34vw', PORTAL)
+
+    def test_los_botones_son_comodos_de_pulsar(self):
+        self.assertIn('min-height:48px', PORTAL)
+
+    def test_el_contexto_respeta_sus_saltos_de_linea(self):
+        """No se cambia ni una palabra del contenido: se le da aire."""
+        self.assertIn('white-space:pre-line', PORTAL)
+        self.assertIn('.detail-context{line-height:1.72', PORTAL)
+
+    def test_no_se_toca_la_identidad_visual(self):
+        """Los colores de marca siguen donde estaban."""
+        self.assertIn('#1a3a8f', PORTAL)
+        self.assertIn("'Playfair Display'", PORTAL)
 
 
 if __name__ == '__main__':

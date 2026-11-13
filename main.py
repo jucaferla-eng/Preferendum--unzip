@@ -4832,9 +4832,23 @@ seed_demo_data()
 # ROUTES: ROOT
 # ══════════════════════════════════════════════════════════════
 
+# PUNTO 6 — POR QUE NO APARECIAN LAS CORRECCIONES.
+#
+# Esta es la pagina que carga el APK (APP_URL termina en '/'), y se servia
+# SIN NINGUNA cabecera Cache-Control. El WebView -y Chrome- podian quedarse
+# con una copia indefinidamente: por eso seguia saliendo la barra de Google
+# y la cabecera antigua por mucho que se desplegara en Render. /voter si
+# las tenia, y por eso ese si se actualizaba.
+#
+# No se cachea ningun HTML de la aplicacion: son paginas que cambian con
+# cada despliegue y pesan poco. Los recursos estaticos no se tocan.
+_SIN_CACHE = {'Cache-Control': 'no-cache, no-store, must-revalidate',
+              'Pragma': 'no-cache', 'Expires': '0'}
+
+
 @app.get('/', response_class=HTMLResponse)
 def root():
-    return HTMLResponse(content="""<!DOCTYPE html>
+    return HTMLResponse(headers=_SIN_CACHE, content="""<!DOCTYPE html>
 <html lang="en" data-source-lang="en" translate="no" class="notranslate" style="background:#090D18;">
 <head>
 <meta charset="UTF-8"/>
@@ -10544,12 +10558,12 @@ def get_results(debate_id: int,
 @app.get('/marketers', response_class=HTMLResponse)
 def marketers_page():
     with open('preferendum_marketers.html', 'r') as f:
-        return f.read()
+        return HTMLResponse(content=f.read(), headers=_SIN_CACHE)
 
 @app.get('/organizers', response_class=HTMLResponse)
 def organizers_page():
     with open('preferendum_organizers.html', 'r') as f:
-        return f.read()
+        return HTMLResponse(content=f.read(), headers=_SIN_CACHE)
 @app.post('/organizers/register')
 def organizer_register(data: RegisterInput, db: Session = Depends(get_db)):
     if db.query(User).filter(func.lower(User.email) == func.lower(data.email)).first():
@@ -10570,7 +10584,7 @@ def organizer_register(data: RegisterInput, db: Session = Depends(get_db)):
 @app.get('/organizer-panel', response_class=HTMLResponse)
 def organizer_panel():
     with open('preferendum_organizer.html', 'r') as f:
-        return f.read()
+        return HTMLResponse(content=f.read(), headers=_SIN_CACHE)
 
 # ══════════════════════════════════════════════════════════════
 # ROUTES: ORGANIZER
@@ -17941,7 +17955,7 @@ def admin_approve_page():
     en segundos, para que una empresa real registrada en vivo (p.ej. durante una
     demo) pueda lanzar su campaña o publicar su consulta de inmediato, sin esperar
     el ciclo normal de selfie + autorización del jefe."""
-    return HTMLResponse(content=ADMIN_APPROVE_PAGE_HTML)
+    return HTMLResponse(content=ADMIN_APPROVE_PAGE_HTML, headers=_SIN_CACHE)
 
 
 ADMIN_APPROVE_PAGE_HTML = """<!DOCTYPE html>
