@@ -46,7 +46,7 @@ PY_SUITES=(
 )
 JS_SUITES=(
   test_prefy.mjs test_prefy_motion.mjs test_prefy_voice.mjs
-  test_prefy_portal_wiring.mjs test_lang_resolver.mjs test_app_native_i18n.mjs
+  test_prefy_portal_wiring.mjs test_historial_navegacion.mjs test_lang_resolver.mjs test_app_native_i18n.mjs
   test_cross_system_language_consistency.mjs test_voter_portal_i18n.mjs
   test_prefy_complete_coverage.mjs
 )
