@@ -182,7 +182,13 @@ export default function App() {
         `);
       }
     });
-    useEffect(() => {
+    return () => sub.remove();
+  }, []);
+
+  // Este efecto tiene que vivir en el cuerpo del componente, nunca dentro
+  // del callback de otro efecto: llamar a useEffect desde un callback de
+  // commit lanza «Invalid hook call» y mata el proceso en el primer render.
+  useEffect(() => {
     if (Platform.OS !== 'android') return;
     const atras = () => {
       // PUNTO 5 — el portal navega DENTRO de la misma pagina. Desde que
@@ -201,11 +207,8 @@ export default function App() {
       }
       return false;       // nada detras: comportamiento normal del sistema
     };
-    const sub = BackHandler.addEventListener('hardwareBackPress', atras);
-    return () => sub.remove();
-  }, []);
-
-  return () => sub.remove();
+    const suscripcion = BackHandler.addEventListener('hardwareBackPress', atras);
+    return () => suscripcion.remove();
   }, []);
 
   const strings = NATIVE_STRINGS[nativeLang] || NATIVE_STRINGS[GLOBAL_FALLBACK_LANGUAGE];
