@@ -23,7 +23,7 @@
     },
     "android": {
       "package": "com.caip.preferendum",
-      "versionCode": 17,
+      "versionCode": 18,
       "adaptiveIcon": {
         "foregroundImage": "./assets/icon.png",
         "backgroundColor": "#0a0d14"
@@ -42,8 +42,7 @@
     "plugins": [
       "expo-asset",
       "expo-font",
-      "expo-secure-store",
-      "expo-notifications"
+      "expo-secure-store"
     ]
   }
 }

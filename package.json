@@ -25,7 +25,6 @@
     "expo-font": "~55.0.8",
     "expo-haptics": "~55.0.15",
     "expo-linear-gradient": "~55.0.15",
-    "expo-notifications": "~55.0.27",
     "expo-secure-store": "~55.0.15",
     "expo-status-bar": "~55.0.6",
     "react": "19.2.0",

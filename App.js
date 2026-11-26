@@ -16,7 +16,6 @@ import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 import { useState, useRef, useEffect } from 'react';
 import * as SecureStore from 'expo-secure-store';
-import * as Notifications from 'expo-notifications';
 import Constants from 'expo-constants';
 
 const BG      = '#0a0d14';
@@ -119,40 +118,26 @@ function resolveNativeLanguage(bridgedLang, deviceTag) {
   return GLOBAL_FALLBACK_LANGUAGE;
 }
 
-// CONSULTATION NOTIFICATIONS DESIGN — only ever called in response to the
-// web page's OWN request_push_permission message, which it only sends
-// right after the user has explicitly turned the setting on in their
-// profile. Never requested on app open, never requested proactively —
-// the OS permission prompt and the app's own consent are the same
-// moment, not two separate asks.
-async function _requestExpoPushTokenAndBridgeBack(webRef) {
-  try {
-    const { status: existing } = await Notifications.getPermissionsAsync();
-    let finalStatus = existing;
-    if (existing !== 'granted') {
-      const { status } = await Notifications.requestPermissionsAsync();
-      finalStatus = status;
-    }
-    if (finalStatus !== 'granted') return;  // user declined — email channel still works regardless
-    const projectId = Constants.expoConfig?.extra?.eas?.projectId;
-    const tokenResponse = await Notifications.getExpoPushTokenAsync(
-      projectId ? { projectId } : undefined
-    );
-    const token = tokenResponse?.data;
-    if (!token || !webRef.current) return;
-    // Platform.OS is a NATIVE value — resolved here, before building the
-    // string that gets injected INTO the WebView's own JS engine (which
-    // has no react-native module access at all).
-    const payload = JSON.stringify({ type: 'expo_push_token', token, platform: Platform.OS });
-    webRef.current.injectJavaScript(`
-      window.postMessage(${JSON.stringify(payload)}, '*');
-      true;
-    `);
-  } catch (e) {
-    // Best-effort — the email channel is the primary, always-working path;
-    // a push-token failure here must never surface as an app error.
-  }
-}
+// NOTIFICACIONES PUSH — RETIRADAS DE ANDROID A PROPOSITO.
+//
+// LA CAUSA, MEDIDA. expo-notifications arrastra Firebase Messaging en
+// Android: su manifiesto inyecta FirebaseInitProvider, un ContentProvider
+// que arranca ANTES que la aplicacion. Sin google_app_id -que solo aporta
+// un google-services.json, y no habia ninguno- Firebase no puede
+// inicializarse y el arranque muere con IllegalStateException: la version
+// 17 se cerraba nada mas abrirla.
+//
+// Comprobado sobre el propio AAB: FirebaseInitProvider y
+// FirebaseMessagingService presentes, y CERO apariciones de google_app_id,
+// gcm_defaultSenderId y google_api_key en los recursos. La version 16, que
+// funcionaba, no llevaba expo-notifications en absoluto.
+//
+// Los avisos POR CORREO no dependen de esto: los envia el servidor y
+// siguen funcionando igual.
+//
+// El codigo de push se conserva integro en la rama
+// push-notificaciones-firebase, para reimplantarlo con Firebase
+// configurado como una mejora aparte.
 
 export default function App() {
   const [ready, setReady] = useState(false);
@@ -283,12 +268,11 @@ export default function App() {
               setNativeLang(resolveNativeLanguage(msg.lang, getDeviceLanguageTag()));
               SecureStore.setItemAsync(BRIDGED_LANG_KEY, msg.lang).catch(() => {});
             }
-            // CONSULTATION NOTIFICATIONS DESIGN — sent by voter_portal.html
-            // immediately after the user turns the setting ON in their
-            // profile (never before, never on app open).
-            if (msg && msg.type === 'request_push_permission') {
-              _requestExpoPushTokenAndBridgeBack(webRef);
-            }
+            // El portal sigue pudiendo pedir permiso de push; mientras las
+            // notificaciones nativas esten retiradas no se hace nada con
+            // ese mensaje. El portal no se rompe: su canal de avisos es el
+            // correo, que gestiona el servidor.
+            // if (msg && msg.type === 'request_push_permission') { ... }
           } catch (err) { /* not our message shape — ignore */ }
         }}
       />
