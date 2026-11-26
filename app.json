@@ -16,7 +16,7 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.caip.preferendumapp",
-      "buildNumber": "92",
+      "buildNumber": "93",
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false
       }

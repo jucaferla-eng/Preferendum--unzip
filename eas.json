@@ -10,8 +10,12 @@
     },
     "preview": {
       "distribution": "internal",
-      "android": { "buildType": "apk" },
-      "ios": { "simulator": false }
+      "android": {
+        "buildType": "apk"
+      },
+      "ios": {
+        "simulator": false
+      }
     },
     "production": {
       "node": "20.19.4",
@@ -22,6 +26,13 @@
       "android": {
         "buildType": "app-bundle",
         "credentialsSource": "remote"
+      }
+    },
+    "simulador": {
+      "node": "20.19.4",
+      "ios": {
+        "simulator": true,
+        "resourceClass": "m-medium"
       }
     }
   },
