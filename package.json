@@ -9,7 +9,9 @@
     "build:ios": "eas build --platform ios",
     "build:android": "eas build --platform android",
     "submit:ios": "eas submit --platform ios",
-    "submit:android": "eas submit --platform android"
+    "submit:android": "eas submit --platform android",
+    "test:hooks": "node test_hooks_app.mjs",
+    "eas-build-post-install": "node test_hooks_app.mjs"
   },
   "dependencies": {
     "@expo/metro-runtime": "~55.0.11",

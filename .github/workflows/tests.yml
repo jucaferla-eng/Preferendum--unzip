@@ -71,6 +71,22 @@ jobs:
           done
           exit $fallos
 
+  # Puerta propia, no dentro del bucle de arriba: ahí un archivo ausente se
+  # salta en silencio, y esta comprobación no puede poder desaparecer sin que
+  # falle. Un useEffect anidado dentro del callback de otro efecto cerró la
+  # aplicación al abrirla en Android (vc17 y vc18, publicadas) y viajaba
+  # también en el build 92 de iOS enviado a Apple.
+  hooks_react:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Los hooks de React se llaman en el cuerpo de su componente
+        run: node test_hooks_app.mjs
+
   auditoria:
     runs-on: ubuntu-latest
     timeout-minutes: 10
