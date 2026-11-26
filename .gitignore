@@ -12,3 +12,10 @@ assets/prefy-media/
 # entorno de pruebas local (make setup)
 .venv-test/
 ci_test.db
+
+# eas metadata:pull descarga la ficha de la tienda, y esa ficha incluye la
+# CONTRASENA de la cuenta de revision de Apple (apple.review.demoPassword).
+# Este repositorio es publico: no puede entrar aqui.
+store.config.json
+store.config.js
+/store/
