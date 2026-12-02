@@ -6297,48 +6297,6 @@ def register(data: RegisterInput, bg: BackgroundTasks, db: Session = Depends(get
                     else 'We could not send your verification code right now — try again shortly, or use /verify/email/send to retry.'),
     }
 
-def _laboratorio_otp_destino() -> str:
-    """Ruta del archivo donde el LABORATORIO LOCAL deja los códigos de segundo
-    factor, o cadena vacía si el canal no está disponible.
-
-    Existe para poder recorrer la interfaz completa —administración incluida—
-    en una copia aislada, sin credenciales de correo y por tanto sin la menor
-    posibilidad de escribirle a una persona real.
-
-    Se exigen DOS condiciones independientes, y producción no cumple NINGUNA:
-
-      1. PREFY_LAB_OTP_FILE apuntando a una ruta donde escribir.
-      2. DATABASE_URL de sqlite. Preferendum en producción corre PostgreSQL,
-         así que aunque la variable de arriba se filtrara a Render el canal
-         seguiría apagado.
-
-    Dicho de otro modo: no hay ninguna variable única que lo encienda en
-    producción. Y si alguna vez se intentara, haría falta además mover la
-    base de datos a sqlite, que es un cambio imposible de hacer por descuido.
-    """
-    destino = (os.getenv('PREFY_LAB_OTP_FILE', '') or '').strip()
-    if not destino:
-        return ''
-    if not (os.getenv('DATABASE_URL', '') or '').strip().lower().startswith('sqlite'):
-        return ''
-    return destino
-
-
-def _entregar_codigo_en_laboratorio(email: str, codigo: str) -> bool:
-    """Deja el código en el archivo del laboratorio. Devuelve True si se
-    entregó, para que el flujo de 2FA continúe igual que con un canal real.
-    Nunca lanza: si no puede escribir, es como si el canal no existiera."""
-    destino = _laboratorio_otp_destino()
-    if not destino:
-        return False
-    try:
-        with open(destino, 'a', encoding='utf-8') as f:
-            f.write(f'{datetime.utcnow().isoformat()}\t{email}\t{codigo}\n')
-        return True
-    except Exception:
-        return False
-
-
 @app.post('/auth/login')
 def login(data: LoginInput, request: Request, bg: BackgroundTasks, db: Session = Depends(get_db)):
     if sec_email_locked(data.email):
@@ -6397,13 +6355,6 @@ def login(data: LoginInput, request: Request, bg: BackgroundTasks, db: Session =
                        expires_at=datetime.utcnow() + timedelta(minutes=10)))
         db.commit()
         email_sent = send_email_otp(user.email, email_code, user.name, _login_lang)
-        # Último recurso SOLO en el laboratorio local: si el envío real no
-        # salió y el canal de laboratorio está disponible (ver
-        # _laboratorio_otp_destino: exige sqlite Y una variable propia), el
-        # código se deja en un archivo del disco para poder recorrer la
-        # interfaz. En producción esta rama no se alcanza jamás.
-        if not email_sent:
-            email_sent = _entregar_codigo_en_laboratorio(user.email, email_code)
 
     twilio_active = bool(os.getenv('TWILIO_ACCOUNT_SID') and os.getenv('TWILIO_AUTH_TOKEN'))
     attempted_sms = bool(user.phone_verified and user.phone and twilio_active)
