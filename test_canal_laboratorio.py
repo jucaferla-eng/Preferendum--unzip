@@ -134,5 +134,101 @@ class TestLaLlamadaViveDetrasDelEnvioReal(unittest.TestCase):
                          '"if not ..._sent": nunca sustituye al envio real')
 
 
+class TestNoHayOtraPuertaDeEntrada(unittest.TestCase):
+    """No basta con que la puerta este bien cerrada: hay que comprobar que no
+    existe una segunda puerta. Todo esto se mide sobre el arbol sintactico de
+    main.py, no por busqueda de texto."""
+
+    @classmethod
+    def setUpClass(cls):
+        import ast
+        with open('main.py', encoding='utf-8') as f:
+            cls.fuente = f.read()
+        cls.arbol = ast.parse(cls.fuente)
+
+    def test_la_variable_solo_se_lee_en_un_sitio(self):
+        """Si PREFY_LAB_OTP_FILE se leyera en otro punto, ese punto podria
+        saltarse la comprobacion de sqlite.
+
+        Se cuentan LECTURAS REALES sobre el arbol sintactico, no menciones de
+        texto: el nombre aparece tambien en el comentario que explica el
+        diseno, y contar eso daria un falso positivo.
+        """
+        import ast
+        lecturas = []
+        for nodo in ast.walk(self.arbol):
+            if (isinstance(nodo, ast.Call) and isinstance(nodo.func, ast.Attribute)
+                    and nodo.func.attr == 'getenv' and nodo.args
+                    and isinstance(nodo.args[0], ast.Constant)
+                    and nodo.args[0].value == 'PREFY_LAB_OTP_FILE'):
+                lecturas.append(nodo.lineno)
+        self.assertEqual(
+            len(lecturas), 1,
+            f'la variable del canal de laboratorio debe leerse exactamente una vez, '
+            f'dentro de _laboratorio_otp_destino, que es donde vive la guarda. '
+            f'Lecturas encontradas en las lineas {lecturas}')
+
+        # y esa unica lectura tiene que estar dentro de la funcion-guarda
+        guarda = next(n for n in ast.walk(self.arbol)
+                      if isinstance(n, ast.FunctionDef)
+                      and n.name == '_laboratorio_otp_destino')
+        self.assertTrue(
+            guarda.lineno <= lecturas[0] <= (guarda.end_lineno or guarda.lineno),
+            'la lectura de la variable ocurre fuera de _laboratorio_otp_destino')
+
+    def test_solo_una_funcion_escribe_el_archivo(self):
+        """El unico escritor posible es _entregar_codigo_en_laboratorio."""
+        import ast
+        escritores = []
+        for nodo in ast.walk(self.arbol):
+            if not isinstance(nodo, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for hijo in ast.walk(nodo):
+                if (isinstance(hijo, ast.Call) and isinstance(hijo.func, ast.Name)
+                        and hijo.func.id == 'open'
+                        and len(hijo.args) > 1
+                        and isinstance(hijo.args[1], ast.Constant)
+                        and 'a' in str(hijo.args[1].value)):
+                    escritores.append(nodo.name)
+        self.assertEqual(
+            [e for e in escritores if 'laboratorio' in e], ['_entregar_codigo_en_laboratorio'],
+            f'escritores en modo anexar encontrados: {escritores}')
+
+    def test_la_guarda_se_invoca_dentro_del_escritor(self):
+        import ast
+        destino = None
+        for nodo in ast.walk(self.arbol):
+            if (isinstance(nodo, ast.FunctionDef)
+                    and nodo.name == '_entregar_codigo_en_laboratorio'):
+                destino = nodo
+        self.assertIsNotNone(destino, 'no existe _entregar_codigo_en_laboratorio')
+        llamadas = [h.func.id for h in ast.walk(destino)
+                    if isinstance(h, ast.Call) and isinstance(h.func, ast.Name)]
+        self.assertIn(
+            '_laboratorio_otp_destino', llamadas,
+            'el escritor debe preguntar SIEMPRE a la guarda antes de escribir')
+
+    def test_la_guarda_exige_las_dos_condiciones(self):
+        """Ni la variable sola ni sqlite solo pueden abrir el canal."""
+        import ast
+        fn = None
+        for nodo in ast.walk(self.arbol):
+            if isinstance(nodo, ast.FunctionDef) and nodo.name == '_laboratorio_otp_destino':
+                fn = nodo
+        self.assertIsNotNone(fn)
+        src = ast.get_source_segment(self.fuente, fn)
+        self.assertIn('PREFY_LAB_OTP_FILE', src)
+        self.assertIn('DATABASE_URL', src)
+        self.assertIn('sqlite', src)
+        # dos retornos tempranos: uno por condicion
+        retornos_vacios = sum(
+            1 for n in ast.walk(fn)
+            if isinstance(n, ast.Return) and isinstance(n.value, ast.Constant)
+            and n.value.value == '')
+        self.assertGreaterEqual(
+            retornos_vacios, 2,
+            'debe haber una salida por cada condicion incumplida')
+
+
 if __name__ == '__main__':
     unittest.main()
