@@ -41,11 +41,26 @@ print("  PREFERENDUM — SYSTEM TEST")
 print("="*55)
 
 # ── 1. ROOT ──────────────────────────────────────────────────
-print("\n[1] Root")
-r = test("GET /", lambda: requests.get(f"{BASE}/"))
-if r:
-    data = r.json()
-    print(f"       System: {data.get('system')} v{data.get('version')}")
+# La raiz dejo de devolver JSON hace tiempo: hoy sirve el portal HTML. Este
+# guion seguia pidiendole `.json()` y reventaba en el primer paso, asi que
+# ninguno de los demas llegaba a ejecutarse. Corregido el 2 de diciembre de
+# 2026: la raiz se comprueba como pagina, y el estado del servicio -que si
+# es JSON- se consulta en /health, que es donde vive.
+print("\n[1] Root y salud del servicio")
+r = test("GET / (portal HTML)", lambda: requests.get(f"{BASE}/"))
+if r is not None:
+    tipo = r.headers.get('content-type', '')
+    print(f"       Content-Type: {tipo.split(';')[0]}  ({len(r.content)} bytes)")
+    if 'html' not in tipo.lower():
+        print(f"  {FAIL}  la raiz deberia servir HTML, no {tipo}")
+
+h = test("GET /health", lambda: requests.get(f"{BASE}/health"))
+if h is not None:
+    try:
+        data = h.json()
+        print(f"       status={data.get('status')}  db={data.get('db')}")
+    except Exception as e:
+        print(f"  {FAIL}  /health no devolvio JSON: {e}")
 
 # ── 2. REGISTER VOTER ────────────────────────────────────────
 print("\n[2] Register voter")

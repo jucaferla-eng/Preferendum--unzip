@@ -15,6 +15,7 @@ Run:
 """
 
 import ast
+import json
 import os
 import re
 import sys
@@ -1442,22 +1443,82 @@ class TestConsultationNotificationsDesign(unittest.TestCase):
         self.assertIn('if (enabled.checked && window.ReactNativeWebView)', node_src)
 
     def test_app_js_only_requests_permission_on_explicit_bridge_message(self):
+        """Si App.js pide el token de notificaciones, tiene que hacerlo SOLO
+        tras el mensaje explicito del portal, nunca por su cuenta.
+
+        Reformulada el 2 de diciembre de 2026: expo-notifications se retiro
+        de Android el 26 de noviembre con autorizacion, asi que exigir la
+        llamada incondicionalmente hacia fallar a la prueba por una decision
+        deliberada. El control sigue vigente en su forma condicional, que es
+        la que de verdad protege el consentimiento: si vuelve la
+        funcionalidad, la peticion debe seguir colgando del puente."""
+        pide = '_requestExpoPushTokenAndBridgeBack' in APP_JS_SRC
+        if not pide:
+            self.assertNotIn(
+                'requestPermissionsAsync', APP_JS_SRC,
+                'no hay puente de notificaciones, asi que tampoco puede haber '
+                'ninguna peticion de permisos suelta en App.js')
+            return
         self.assertIn("msg.type === 'request_push_permission'", APP_JS_SRC)
         self.assertIn('_requestExpoPushTokenAndBridgeBack(webRef)', APP_JS_SRC)
 
     def test_app_js_never_requests_permission_on_mount_or_app_open(self):
         """Regression guard against the easiest way to violate consent:
-        calling the permission function from a useEffect (app-open) path
-        instead of only from the onMessage bridge handler. The function
-        NAME appears exactly twice in the whole file — its own
-        definition, and the single call site inside onMessage — proving
-        there is no second (e.g. useEffect) call site anywhere."""
-        self.assertEqual(APP_JS_SRC.count('_requestExpoPushTokenAndBridgeBack'), 2)
-        for effect_block in re.findall(r'useEffect\(\(\) => \{.*?\n  \}, \[\]\);', APP_JS_SRC, re.DOTALL):
-            self.assertNotIn('_requestExpoPushTokenAndBridgeBack', effect_block)
+        asking for notification permission on app open instead of only in
+        response to something the user just did.
 
-    def test_app_json_declares_the_notifications_plugin(self):
-        self.assertIn('"expo-notifications"', APP_JSON_SRC)
+        Reformulada el 2 de diciembre de 2026. Antes exigia que la funcion
+        `_requestExpoPushTokenAndBridgeBack` apareciera exactamente dos
+        veces, asi que al retirarse expo-notifications de Android el 26 de
+        noviembre -con autorizacion, por el cierre al abrir- la prueba
+        empezo a fallar aunque el control estaba MAS satisfecho que antes:
+        ya no se pide permiso en ningun sitio.
+
+        El control se mantiene, expresado sobre la CONDUCTA y no sobre un
+        nombre concreto: ningun efecto de montaje puede pedir permisos de
+        notificacion. Si la funcionalidad vuelve, esta prueba la seguira
+        vigilando sin necesidad de retocarla."""
+        peticiones = ('requestPermissionsAsync', 'getExpoPushTokenAsync',
+                      '_requestExpoPushTokenAndBridgeBack')
+        for effect_block in re.findall(r'useEffect\(\(\) => \{.*?\n  \}, \[\]\);',
+                                       APP_JS_SRC, re.DOTALL):
+            for nombre in peticiones:
+                self.assertNotIn(
+                    nombre, effect_block,
+                    f'{nombre} aparece en un efecto de montaje: eso pide permiso '
+                    'al abrir la aplicacion, sin que el usuario lo haya solicitado')
+
+    def test_app_json_plugins_and_package_json_dependencies_agree(self):
+        """app.json y package.json no pueden contradecirse sobre
+        expo-notifications.
+
+        Sustituye a `test_app_json_declares_the_notifications_plugin`, que
+        daba por hecho que la funcionalidad siempre estaria presente. El
+        control que de verdad hace falta es otro, y lo aprendimos caro: el
+        13 de noviembre DOS compilaciones de EAS fallaron seguidas porque
+        app.json y package.json no coincidian -primero faltaba la
+        dependencia, despues faltaba en el lockfile-. Localmente funcionaba
+        porque node_modules tenia copias fantasma; la nube instala desde el
+        lockfile y no perdona.
+
+        Asi que lo que se exige es coherencia, no presencia: el complemento
+        se declara si y solo si la dependencia existe."""
+        pkg = json.loads(Path(__file__).with_name('package.json').read_text(encoding='utf-8'))
+        lock_path = Path(__file__).with_name('package-lock.json')
+        dependencias = {**pkg.get('dependencies', {}), **pkg.get('devDependencies', {})}
+        en_package = 'expo-notifications' in dependencias
+        en_plugins = '"expo-notifications"' in APP_JSON_SRC
+        self.assertEqual(
+            en_package, en_plugins,
+            'app.json declara el complemento expo-notifications pero package.json no lo '
+            'lista como dependencia, o al reves. Esa discrepancia es exactamente la que '
+            'rompio dos compilaciones el 13 de noviembre.')
+        if en_package and lock_path.exists():
+            lock = json.loads(lock_path.read_text(encoding='utf-8'))
+            self.assertIn(
+                'node_modules/expo-notifications', lock.get('packages', {}),
+                'la dependencia esta en package.json pero no en el lockfile: la nube '
+                'instala desde el lockfile y la compilacion fallara')
 
 
 class TestAnnualRentalPricesJobBugFix(unittest.TestCase):
