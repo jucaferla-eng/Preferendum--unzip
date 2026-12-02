@@ -39,6 +39,20 @@ function assertTrue(cond, msg) { if (cond) passed++; else { failed++; failures.p
 
 const SERVER = 'http://127.0.0.1:8000';
 
+// Esta suite necesita el servidor vivo: su razon de ser es leer los BYTES
+// REALES que devuelve GET /voter, no una copia del archivo fuente. Donde no
+// hay servidor -GitHub Actions, por ejemplo- la respuesta honesta es omitirla
+// con un motivo visible, no acumular fallos que no dicen nada del codigo.
+try {
+  const sonda = await fetch(SERVER + '/health', { signal: AbortSignal.timeout(2500) });
+  if (!sonda.ok) throw new Error('salud ' + sonda.status);
+} catch {
+  console.log('OMITIDA: no hay servidor en ' + SERVER + '.');
+  console.log('Esta prueba lee la respuesta real de /voter, asi que sin servidor');
+  console.log('no puede afirmar nada. Levanta el laboratorio y vuelve a ejecutarla.');
+  process.exit(0);
+}
+
 const CHROME_CANDIDATES = [
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   '/usr/bin/google-chrome',

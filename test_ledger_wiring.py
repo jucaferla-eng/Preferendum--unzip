@@ -1122,9 +1122,19 @@ class TestChange002And003NotWeakened(Base):
             return blocks
 
         for fname in ('eligibility.py', 'socioeconomic.py'):
-            old_src = subprocess.run(
+            # Mismo cuidado que en test_socioeconomic_wiring: si el commit
+            # base no esta en el clon -GitHub Actions clona a profundidad 1-
+            # `git show` falla, la base queda vacia y todo parece nuevo. Se
+            # omite con un motivo claro en vez de dar un rojo enganoso.
+            _ref = subprocess.run(
                 ['git', 'show', f'{baseline_sha}:{fname}'],
-                cwd=parent, capture_output=True, text=True).stdout
+                cwd=parent, capture_output=True, text=True)
+            if _ref.returncode != 0 or not _ref.stdout.strip():
+                raise unittest.SkipTest(
+                    f'no se puede leer {fname} en {str(baseline_sha)[:8]} '
+                    '(historial incompleto): sin base de comparacion no hay nada '
+                    'que afirmar')
+            old_src = _ref.stdout
             new_src = (parent / fname).read_text(encoding='utf-8')
             old_blocks = top_level_blocks(old_src)
             new_blocks = top_level_blocks(new_src)

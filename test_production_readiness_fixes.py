@@ -934,8 +934,19 @@ class TestPrefy480pSwitchover(unittest.TestCase):
             'prefy/welcome/heygen_project 3/Prefy_bienvenida_en_app_Preferendum_version_3_480p.mp4',
         )
         # Cross-check against the actual upload-script function too.
+        #
+        # El guion vivia SIN SEGUIMIENTO en git: estaba en el disco de quien
+        # lo escribio pero no en el repositorio, asi que en GitHub Actions
+        # esta linea lanzaba FileNotFoundError y tumbaba la suite entera.
+        # Ya se incorporo al repositorio; aun asi, si algun dia falta, la
+        # comprobacion principal de arriba -la regla del sufijo, que es lo
+        # que de verdad importa- debe seguir ejecutandose.
         import importlib.util
-        spec = importlib.util.spec_from_file_location('_cpv', MAIN.with_name('scripts') / 'compress_prefy_videos.py')
+        guion = MAIN.with_name('scripts') / 'compress_prefy_videos.py'
+        if not guion.exists():
+            self.skipTest(f'no esta {guion.name}: la regla del sufijo ya quedo '
+                          'comprobada arriba, falta solo el contraste cruzado')
+        spec = importlib.util.spec_from_file_location('_cpv', guion)
         cpv = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cpv)
         sample_key = 'prefy/Campaña /heygen_project/Guia_del_area_de_campanas_de_Preferendum_1080_6-de/Guia_del_area_de_campanas_de_Preferendum.mp4'
