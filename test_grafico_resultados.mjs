@@ -1,4 +1,7 @@
-// test_grafico_resultados.mjs — el grafico de resultados, comprobado por GEOMETRIA.
+// test_grafico_resultados.mjs — la pantalla de resultados, comprobada por lo
+// que REALMENTE dibuja: la geometria del anillo y el texto de la tarjeta de
+// verificacion. Dos defectos encontrados el 2 y 3 de diciembre de 2026
+// mirando la pantalla, no las cifras.
 //
 // POR QUE EXISTE. El 2 de diciembre de 2026, recorriendo la consulta de
 // laboratorio con 26 votos reales de prueba (12 / 7 / 5 / 2) en el simulador
@@ -165,6 +168,68 @@ comprobar(Math.abs(rel0 - pequeno.sectores[0].ancho / 2) < 0.5,
 // Sin votos no se inventa ningun grafico.
 comprobar(!renderDonut(['A'], {A: 0}, 0, COLORES).includes('<svg'),
   'sin votos no se dibuja un anillo de ceros');
+
+// ── 5. La otra cifra de la misma pantalla: el indice de legitimidad ────────
+//
+// VISTO EL MISMO DIA, al verificar un voto con su codigo en la consulta de
+// laboratorio: la tarjeta decia «Indice de legitimidad de esta consulta —
+// 0 %» en rojo, con la barra vacia, y justo debajo «0 de 0 votantes
+// confirmaron...». El indice es confirmaciones_correctas / confirmaciones, y
+// el servidor lo deja en 0.0 cuando no hay ninguna; una consulta recien
+// cerrada en la que nadie ha pulsado todavia el boton salia con la peor nota
+// posible. Aqui se ejecuta la funcion REAL del portal contra un servidor
+// fingido, para comprobar que ya no afirma eso.
+function extraer(nombre) {
+  const i = fuente.indexOf(`async function ${nombre}(`);
+  if (i < 0) throw new Error(`voter_portal.html ya no define ${nombre}`);
+  let p = 0, f = -1;
+  for (let k = fuente.indexOf('{', i); k < fuente.length; k++) {
+    if (fuente[k] === '{') p++;
+    else if (fuente[k] === '}') { p--; if (p === 0) { f = k + 1; break; } }
+  }
+  return fuente.slice(i, f);
+}
+
+async function verificar(respuesta) {
+  const nodos = {
+    'verify-code-input': {value: 'VER00001'},
+    'verify-code-result': {innerHTML: ''},
+  };
+  const documento = {getElementById: id => nodos[id] || null};
+  const traer = async () => ({ok: true, json: async () => respuesta});
+  const fn = new Function('document', 'fetch', 'API', 'esc',
+    extraer('verifyVoteCode') + '; return verifyVoteCode;')(documento, traer, '', esc);
+  await fn(1);
+  return nodos['verify-code-result'].innerHTML;
+}
+
+const sinConfirmar = await verificar({
+  found: true, already_verified: true, your_vote: 'Manana (8 a 14)',
+  legitimacy_score: 0.0, verifications_ok: 0, verifications_total: 0});
+comprobar(sinConfirmar.includes('Manana (8 a 14)'),
+  'la tarjeta sigue diciendo como se conto el voto');
+comprobar(!/>0%</.test(sinConfirmar),
+  'sin confirmaciones NO se afirma un indice de legitimidad del 0 %');
+comprobar(!sinConfirmar.includes('0 de 0 votantes'),
+  'sin confirmaciones no se muestra el «0 de 0 votantes»');
+comprobar(/[Tt]odav(í|i)a no disponible/.test(sinConfirmar),
+  'sin confirmaciones se dice que el indice aun no esta disponible');
+
+const conConfirmaciones = await verificar({
+  found: true, already_verified: true, your_vote: 'Tarde (14 a 20)',
+  legitimacy_score: 92.3, verifications_ok: 12, verifications_total: 13});
+comprobar(conConfirmaciones.includes('92.3%'),
+  'con confirmaciones si se muestra el indice real');
+comprobar(conConfirmaciones.includes('12 de 13 votantes'),
+  'y se muestra de cuantos votantes sale');
+comprobar(conConfirmaciones.includes('#16a34a'),
+  'un indice del 92,3 % se pinta en verde, no en rojo');
+
+const malo = await verificar({
+  found: true, already_verified: true, your_vote: 'A',
+  legitimacy_score: 20.0, verifications_ok: 1, verifications_total: 5});
+comprobar(malo.includes('20%') && malo.includes('#dc2626'),
+  'un indice realmente bajo (1 de 5) si se pinta en rojo');
 
 console.log(`\n${pasadas} pasadas, ${fallos.length} fallidas`);
 if (fallos.length) {

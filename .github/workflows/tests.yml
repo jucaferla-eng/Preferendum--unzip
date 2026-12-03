@@ -84,7 +84,8 @@ jobs:
                    test_prefy_portal_wiring.mjs test_lang_resolver.mjs \
                    test_app_native_i18n.mjs test_cross_system_language_consistency.mjs \
                    test_voter_portal_i18n.mjs test_prefy_complete_coverage.mjs \
-                   test_historial_navegacion.mjs test_prefy_voice_browser.mjs; do
+                   test_historial_navegacion.mjs test_prefy_voice_browser.mjs \
+                   test_grafico_resultados.mjs; do
             # test_prefy_real_page.mjs queda FUERA a proposito: necesita un
             # servidor vivo en 127.0.0.1:8000 para leer los bytes reales de
             # /voter, y aqui no lo hay. Se ejecuta en local contra el

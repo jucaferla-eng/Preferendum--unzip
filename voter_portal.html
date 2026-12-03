@@ -4566,7 +4566,22 @@ async function verifyVoteCode(debateId) {
     }
     if (d.already_verified) {
       const score = d.legitimacy_score ?? null;
-      const scoreHtml = score !== null ? `
+      const confirmaciones = d.verifications_total || 0;
+      // SIN CONFIRMACIONES NO HAY INDICE, Y DECIR 0 % ES MENTIR.
+      //
+      // EL DEFECTO, VISTO el 3 de diciembre al verificar un voto en la
+      // consulta de laboratorio: la tarjeta mostraba «Indice de legitimidad
+      // de esta consulta — 0 %» en rojo, con la barra vacia, y debajo
+      // «0 de 0 votantes confirmaron...». El indice es ok/total y el
+      // servidor lo deja en 0.0 cuando total es 0, asi que una consulta
+      // recien cerrada en la que nadie ha pulsado todavia «Si, esta
+      // correcto» aparecia con la peor nota posible. El rojo decia
+      // «esta votacion no es fiable» cuando el dato real era «aun no hay
+      // ninguna respuesta».
+      //
+      // Un porcentaje solo significa algo con denominador. Sin
+      // confirmaciones se dice eso, y no se pinta ninguna barra.
+      const scoreHtml = (score !== null && confirmaciones > 0) ? `
         <div style="margin-top:14px;background:#fff;border-radius:10px;padding:14px;border:1.5px solid #e5e7eb;">
           <div style="font-size:12px;color:#7a7570;margin-bottom:6px;">Índice de legitimidad de esta consulta</div>
           <div style="display:flex;align-items:center;gap:10px;">
@@ -4575,8 +4590,12 @@ async function verifyVoteCode(debateId) {
             </div>
             <div style="font-size:18px;font-weight:800;color:${score>=80?'#16a34a':score>=50?'#f59e0b':'#dc2626'};">${score}%</div>
           </div>
-          <div style="font-size:11px;color:#7a7570;margin-top:5px;">${d.verifications_ok || 0} de ${d.verifications_total || 0} votantes confirmaron que su voto está bien contabilizado</div>
-        </div>` : '';
+          <div style="font-size:11px;color:#7a7570;margin-top:5px;">${d.verifications_ok || 0} de ${confirmaciones} votantes confirmaron que su voto está bien contabilizado</div>
+        </div>` : `
+        <div style="margin-top:14px;background:#fff;border-radius:10px;padding:14px;border:1.5px solid #e5e7eb;">
+          <div style="font-size:12px;color:#7a7570;margin-bottom:4px;">Índice de legitimidad de esta consulta</div>
+          <div style="font-size:12.5px;color:#374151;line-height:1.5;">Todavía no disponible: ningún votante ha confirmado ni disputado su recuento en esta consulta.</div>
+        </div>`;
       result.innerHTML = `<div style="background:#f0fdf4;border:1.5px solid #86efac;border-radius:12px;padding:16px;">
         <div style="font-size:15px;font-weight:700;color:#16a34a;margin-bottom:6px;">✅ Este voto ya fue verificado</div>
         <div style="font-size:13px;color:#374151;margin-bottom:4px;">Tu voto fue contabilizado como: <strong>${esc(d.your_vote)}</strong></div>
