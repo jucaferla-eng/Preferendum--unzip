@@ -401,11 +401,48 @@ class TestNoRegressionInEstablishedBehavior(unittest.TestCase):
         src = _src_of(node)
         self.assertIn('db.query(AdImpressionLog)', src)
 
-    def test_organizers_debates_create_endpoint_unchanged_role_gate(self):
+    def test_organizers_debates_create_endpoint_not_weakened(self):
+        """La puerta de /organizers/debates no puede ABLANDARSE.
+
+        3 DIC 2026 — esta prueba exigia el literal
+        `user.role not in ('organizer','admin')`, es decir, fijaba una
+        REDACCION concreta de la guarda. Lo que protegia de verdad —que
+        nadie afloje esa ruta de pasada, arreglando otra cosa— sigue
+        vigente, pero la guarda se ENDURECIO: miraba solo la etiqueta del
+        rol, y resulta que era la puerta floja de las dos que hacian lo
+        mismo (no exigia perfil acreditado ni pasaba por moderacion,
+        mientras /organizer/consultations hacia ambas cosas). Ahora delega
+        en esa, de modo que hay un solo comportamiento.
+
+        Se comprueba la cadena entera, que es mas fuerte que el literal
+        anterior: la ruta no construye la consulta por su cuenta, delega
+        en la que si verifica, y esa verifica contra la ACREDITACION.
+        """
         node = _route_function('post', '/organizers/debates')
         self.assertIsNotNone(node)
         src = _src_of(node)
-        self.assertIn("user.role not in ('organizer', 'admin')", src)
+
+        # 1. Ya no construye la consulta por su cuenta: si lo hiciera,
+        #    volveria a haber dos caminos que pueden divergir.
+        self.assertNotIn('Debate(', src,
+                         '/organizers/debates vuelve a crear la consulta por '
+                         'su cuenta, en vez de pasar por la puerta unica')
+        # 2. Delega en la ruta que si comprueba.
+        self.assertIn('create_organizer_consultation(', src,
+                      '/organizers/debates ya no delega en la puerta verificada')
+
+        # 3. Y esa comprueba la autoridad, no la etiqueta.
+        estricta = _src_of(_route_function('post', '/organizer/consultations'))
+        self.assertIn('_autoridad_para_consulta(', estricta,
+                      'la puerta verificada dejo de comprobar la autoridad')
+        self.assertIn('_moderate_consultation(', estricta,
+                      'se perdio la moderacion previa a publicar')
+
+        # 4. La autoridad exige perfil de organizacion APROBADO.
+        autoridad = _src_of(_function('_autoridad_para_consulta'))
+        self.assertIn("_es_organizacion(perfil.org_type)", autoridad)
+        self.assertIn("status != 'approved'", autoridad)
+        self.assertIn("status == 'suspended'", autoridad)
 
     def test_geo_importer_and_geo_models_untouched(self):
         """Priority 5 explicitly must not reopen the paused geography-

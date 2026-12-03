@@ -1030,12 +1030,23 @@ class TestCicloCompleto(Base):
                          'ya no se pasa por la dirección')
         self.assertNotIn('X-Admin-Secret', h,
                          'el navegador no debe conocer el secreto')
-        self.assertIn('/admin/accreditation/pending', h)
+        # 3 DIC 2026 — el listado paso de /pending a /solicitudes, que
+        # ademas de lo pendiente devuelve lo aprobado, lo rechazado, lo
+        # suspendido y los contadores. Se exigen todas las rutas que la
+        # pantalla usa ahora, incluidas las nuevas: la comprobacion no se
+        # relaja, se amplia.
+        self.assertIn('/admin/accreditation/solicitudes', h)
         self.assertIn('/admin/accreditation/document', h)
         self.assertIn('/admin/accreditation/decide', h)
+        self.assertIn('/admin/accreditation/historial', h)
+        self.assertIn('/admin/accreditation/permiso', h)
         for texto in ('Aprobar', 'Rechazar', 'Pedir antecedentes',
-                      'Ver documento', 'crear_empresa'):
+                      'Ver documento', 'crear_empresa',
+                      'Suspender permiso', 'Reactivar permiso', 'Historial'):
             self.assertIn(texto, h, f'la pantalla no ofrece {texto}')
+        # Y las decisiones siguen pidiendo el segundo factor.
+        self.assertIn('/admin/accreditation/request-code', h)
+        self.assertIn('codigo_verificacion', h)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1327,7 +1338,27 @@ class TestFormularioCrearConsulta(Base):
         self.assertIn('id="acred-subir-doc"', self.html)
 
     def test_escapa_el_html_del_estado(self):
-        self.assertIn('_escaparHtml(est.status', self.js)
+        """El estado que viene del servidor no puede inyectar HTML.
+
+        3 DIC 2026 — la prueba exigia el literal `_escaparHtml(est.status`.
+        El campo pasó a llamarse `estado_solicitud_empresarial` (hay dos
+        estados distintos que antes se confundian en uno), y la prueba se
+        puso roja aunque el escape seguia ahi. Vigilaba un NOMBRE.
+        Ahora vigila la conducta: todo lo que venga de `est.` y se inyecte
+        en innerHTML pasa por _escaparHtml.
+        """
+        import re
+        # Cada interpolacion de un campo del estado dentro del innerHTML
+        # tiene que ir envuelta. Se buscan las que NO lo estan.
+        sospechosas = re.findall(r"\+\s*(est\.[a-z_]+)\s*\+", self.js)
+        for expr in sospechosas:
+            self.fail(f'{expr} se concatena al HTML sin _escaparHtml')
+        self.assertIn('_escaparHtml(est.', self.js,
+                      'el estado del servidor ya no se escapa en ninguna parte')
+        for campo in ('estado_solicitud_empresarial', 'company_name', 'cargo',
+                      'motivo_rechazo'):
+            self.assertIn(f'_escaparHtml(est.{campo}', self.js,
+                          f'est.{campo} se pinta sin escapar')
 
     def test_el_campo_requerido_no_falla_en_silencio(self):
         # Un retorno mudo en un botón es indistinguible de "no pasó nada".

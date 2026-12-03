@@ -51,6 +51,7 @@ jobs:
                    test_production_readiness_fixes test_integration_http \
                    test_e2e_commercial test_recorrido_completo \
                    test_estado_publicacion_consulta test_canal_laboratorio \
+                   test_crear_consulta_ciudadana test_administracion_general \
                    test_acreditacion_empresarial test_representacion_empresarial \
                    test_campanas_portal test_cuenta_de_prueba \
                    test_voto_verificacion_facial test_experiencia_movil \
@@ -85,7 +86,7 @@ jobs:
                    test_app_native_i18n.mjs test_cross_system_language_consistency.mjs \
                    test_voter_portal_i18n.mjs test_prefy_complete_coverage.mjs \
                    test_historial_navegacion.mjs test_prefy_voice_browser.mjs \
-                   test_grafico_resultados.mjs; do
+                   test_grafico_resultados.mjs test_portal_crear_consulta.mjs; do
             # test_prefy_real_page.mjs queda FUERA a proposito: necesita un
             # servidor vivo en 127.0.0.1:8000 para leer los bytes reales de
             # /voter, y aqui no lo hay. Se ejecuta en local contra el

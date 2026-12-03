@@ -37,6 +37,7 @@ from sqlalchemy import (create_engine, Column, Integer, String, Boolean,
                         Index, func, text)
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, validator
 import jwt
@@ -200,6 +201,107 @@ def _is_full_demo_account(email) -> bool:
     underlying identities stay distinct constants/predicates above,
     never merged into one."""
     return _is_google_full_review_account(email) or _is_jc_full_demo_account(email)
+
+# ══════════════════════════════════════════════════════════════
+# ADMINISTRACION GENERAL DE PREFERENDUM — lista nominal de cuentas
+# ══════════════════════════════════════════════════════════════
+#
+# QUE ES ESTO. La administracion general -revisar acreditaciones, aprobar o
+# rechazar empresas y anunciantes, consultar documentos de identidad y de
+# cargo- es el permiso mas alto del sistema. Hasta ahora dependia de una
+# sola cosa: que la columna users.role dijera 'admin'. Eso tiene dos
+# problemas:
+#
+#   1. Una columna se puede escribir. De hecho SE ESCRIBIA sola: hasta el
+#      3 de diciembre de 2026 el rol del token se volcaba a la base en
+#      cuanto cualquier manejador hacia commit (ver get_current_user). Un
+#      unico accidente convertia a un ciudadano en administrador PARA
+#      SIEMPRE.
+#   2. No existia forma de decir "solo estas personas". Cualquier fila con
+#      role='admin' mandaba, viniera de donde viniera.
+#
+# LA REGLA AHORA. Si PREFY_ADMIN_ACCOUNTS esta configurada, la
+# administracion general es EXACTAMENTE esa lista y nada mas: la columna
+# role deja de bastar por si sola. Cada entrada nombra a la persona por
+# DOS datos que tienen que casar los dos contra la MISMA fila de usuarios:
+#
+#     PREFY_ADMIN_ACCOUNTS="537:alguien@ejemplo.com,901:otra@ejemplo.com"
+#
+# Exigir id Y correo es deliberado. Si manana alguien cambia el correo de
+# la cuenta 537, o si se crea otra cuenta con ese correo, el par deja de
+# casar y el acceso se cierra solo. Un dato suelto no abre nada.
+#
+# POR QUE UNA VARIABLE Y NO UNA CONSTANTE: este repositorio es PUBLICO.
+# Escribir aqui el correo de una persona lo publica. Ademas asi se autoriza
+# o revoka a alguien cambiando una variable en Render, sin desplegar —que
+# es exactamente lo que hara falta para sumar una segunda cuenta.
+#
+# SIN LA VARIABLE no se rompe nada: se conserva el comportamiento anterior
+# (manda users.role), porque hay entornos -las pruebas, el laboratorio-
+# donde no tiene sentido nombrar a nadie. Pero en produccion, mientras no
+# se configure, la lista nominal no esta actuando. Se avisa al arrancar.
+def _cuentas_administrativas() -> dict:
+    """{user_id: correo} de las cuentas autorizadas. Vacio si no hay lista."""
+    crudo = os.getenv('PREFY_ADMIN_ACCOUNTS', '') or ''
+    cuentas = {}
+    for entrada in crudo.split(','):
+        entrada = entrada.strip()
+        if not entrada or ':' not in entrada:
+            continue
+        ident, correo = entrada.split(':', 1)
+        ident, correo = ident.strip(), correo.strip().lower()
+        if not ident.isdigit() or '@' not in correo:
+            continue
+        cuentas[int(ident)] = correo
+    return cuentas
+
+
+def _hay_lista_administrativa() -> bool:
+    return bool(_cuentas_administrativas())
+
+
+def _es_administrador(user, db=None) -> bool:
+    """La unica respuesta a "¿esta persona manda en Preferendum?".
+
+    Con lista configurada: el id Y el correo de la cuenta tienen que casar
+    con una entrada. La columna role NO basta —asi, aunque algo volviera a
+    escribir 'admin' en una fila, esa fila no abriria la administracion—.
+
+    Sin lista configurada: se conserva el comportamiento historico, que es
+    mirar users.role. No se endurece a ciegas un entorno que todavia no ha
+    nombrado a nadie.
+
+    `db` es opcional y solo importa en ese segundo caso: con sesion se lee
+    el rol GUARDADO, no el que get_current_user haya puesto en memoria para
+    impersonar. Asi lo que se le dice al navegador en /auth/me coincide con
+    lo que decidira la puerta.
+    """
+    if user is None:
+        return False
+    cuentas = _cuentas_administrativas()
+    if not cuentas:
+        rol = (getattr(user, 'role', '') or '')
+        if db is not None:
+            guardado = db.query(User.role).filter(User.id == user.id).scalar()
+            rol = guardado or ''
+        return rol == 'admin'
+    esperado = cuentas.get(getattr(user, 'id', None))
+    if not esperado:
+        return False
+    return (getattr(user, 'email', '') or '').strip().lower() == esperado
+
+
+if not _hay_lista_administrativa():
+    print('[SECURITY] PREFY_ADMIN_ACCOUNTS sin configurar — la administracion '
+          'general sigue dependiendo de users.role. Configurala con pares '
+          'id:correo para limitarla a cuentas nominadas.')
+else:
+    # Cuantas, y sus ids. Los CORREOS no se imprimen: los logs del servicio
+    # se consultan desde el panel de Render y no tienen por que llevar
+    # direcciones personales.
+    print('[SECURITY] administracion general limitada a '
+          f'{len(_cuentas_administrativas())} cuenta(s) nominada(s): '
+          f'id {sorted(_cuentas_administrativas())}')
 
 # ══════════════════════════════════════════════════════════════
 # MODELS
@@ -922,6 +1024,35 @@ class MarketerProfile(Base):
     # intactos y con sus permisos, pero no pueden acreditar empleados hasta
     # que una revision manual los asocie (decision 7).
     company_id           = Column(Integer, nullable=True, index=True)
+
+
+class AccreditationDecision(Base):
+    """El historial de decisiones de acreditacion. Una fila por decision.
+
+    POR QUE EXISTE. Cada aprobacion o rechazo cambia lo que una empresa
+    puede hacer en Preferendum, y hasta ahora el unico rastro era una
+    linea de `print` en el log del servidor: se perdia con el reinicio, no
+    se podia consultar desde ninguna parte y no habia forma de responder
+    «quien aprobo a esta empresa, cuando y por que». Una decision que
+    concede permisos tiene que poder auditarse.
+
+    PRIVACIDAD. Guarda identificadores internos y el motivo escrito por
+    quien revisa. NO guarda documentos, ni el RUT de la persona, ni su
+    telefono, ni su correo: esos datos siguen viviendo solo en el perfil y
+    se consultan de uno en uno por su ruta autenticada.
+    """
+    __tablename__ = 'accreditation_decisions'
+    id            = Column(Integer, primary_key=True)
+    perfil_tipo   = Column(String, index=True)          # organizador | anunciante
+    user_id       = Column(Integer, index=True)         # el solicitante
+    company_id    = Column(Integer, nullable=True)
+    decision      = Column(String, index=True)          # approved|rejected|more_info|suspended
+    estado_previo = Column(String, default='')
+    estado_nuevo  = Column(String, default='')
+    motivo        = Column(Text, default='')
+    decidido_por  = Column(String, default='')          # nombre + id del administrador
+    admin_user_id = Column(Integer, nullable=True, index=True)
+    created_at    = Column(DateTime, default=datetime.utcnow, index=True)
 
 
 class MarketerAuthorizationRequest(Base):
@@ -2378,10 +2509,37 @@ def get_current_user(
         user = db.query(User).filter(User.id == int(payload['sub'])).first()
         if not user:
             raise HTTPException(404, 'User not found')
-        # Rol del token tiene prioridad sobre el de la DB (permite override via admin/user-token)
+        # EL ROL DEL TOKEN SE APLICA EN MEMORIA Y NUNCA LLEGA A LA BASE.
+        #
+        # EL DEFECTO, REPRODUCIDO el 3 de diciembre de 2026. Esta linea era
+        # `user.role = token_role` sobre un objeto ORM VIVO, de modo que
+        # SQLAlchemy lo marcaba como sucio. Cualquier manejador posterior
+        # que hiciera db.commit() -y basta POST /profile/language, que
+        # guarda el idioma- escribia tambien el rol del token en la fila
+        # del usuario. Medido: un ciudadano con rol 'voter' en la base, al
+        # que se le fabrico un token con rol 'admin', quedaba con
+        # role='admin' GRABADO tras una sola llamada inofensiva; a partir
+        # de ahi su token NORMAL ya abria la administracion.
+        #
+        # Esa es, casi con seguridad, la anomalia que vimos en el
+        # laboratorio: un organizador que aparecia con rol administrativo
+        # sin que ninguna ruta se lo hubiera concedido.
+        #
+        # Consecuencias que tenia, mas alla del laboratorio:
+        #   · un rol revocado en la base volvia solo en cuanto el usuario
+        #     tocaba su perfil con un token antiguo: revocar no servia;
+        #   · /admin/user-token?role=... es una herramienta de
+        #     mantenimiento para impersonar en pruebas, y convertia esa
+        #     impersonacion TEMPORAL en un cambio PERMANENTE.
+        #
+        # set_committed_value le dice a SQLAlchemy "este es el valor ya
+        # guardado": no hay cambio que volcar, asi que no se emite ningun
+        # UPDATE. La impersonacion sigue funcionando exactamente igual
+        # dentro de la peticion -no se retira ningun mecanismo de
+        # mantenimiento-, pero muere con ella.
         token_role = payload.get('role', '')
-        if token_role:
-            user.role = token_role
+        if token_role and token_role != user.role:
+            set_committed_value(user, 'role', token_role)
         return user
     except jwt.ExpiredSignatureError:
         raise HTTPException(401, 'Token expired')
@@ -6587,7 +6745,11 @@ def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
         # autorizacion la resuelve el servidor en cada ruta, asi que falsear
         # esto en el navegador no abre nada.
         'role': user.role,
-        'is_admin': user.role == 'admin',
+        # Misma funcion que usa la puerta del servidor, no una copia: si
+        # aqui dice que si, /admin/* abrira; si dice que no, no. Sigue
+        # siendo informativo -falsearlo en el navegador no abre nada-, pero
+        # ya no puede contradecir a la puerta.
+        'is_admin': _es_administrador(user, db),
         # PUNTO 7. El portal pide la camara ANTES de votar, y lo hacia para
         # todo el mundo: la cuenta designada quedaba atascada ahi y nunca
         # llegaba al servidor, que si la exime. Igual que paso con el
@@ -6883,7 +7045,7 @@ def _notificar_decision_acreditacion(*, email: str, nombre: str,
 
 
 def _aplicar_decision_acreditacion(db: Session, Perfil, p, decision: str,
-                                   motivo: str, quien: str):
+                                   motivo: str, quien: str, admin_user_id=None):
     """El UNICO sitio donde una acreditacion cambia de estado.
 
     Existian dos puertas: estas rutas administrativas y las de
@@ -6894,6 +7056,7 @@ def _aplicar_decision_acreditacion(db: Session, Perfil, p, decision: str,
 
     Devuelve (estado, notificado).
     """
+    estado_previo = p.status
     if decision == 'approved':
         if _es_organizacion(p.org_type) and not p.company_id:
             raise HTTPException(409,
@@ -6920,6 +7083,25 @@ def _aplicar_decision_acreditacion(db: Session, Perfil, p, decision: str,
         motivo=p.rejection_reason or '')
     # Queda registrado quien decidio, cuando y el resultado. Sin datos
     # personales del solicitante: solo su id interno.
+    #
+    # Y AHORA TAMBIEN EN LA BASE. El `print` de abajo se conserva porque es
+    # util en el log en vivo, pero se pierde al reiniciar: no servia para
+    # responder «quien aprobo a esta empresa y por que», que es
+    # exactamente lo que hay que poder responder sobre una decision que
+    # concede permisos. La fila guarda identificadores y motivo; nunca
+    # documentos ni datos personales del solicitante.
+    try:
+        db.add(AccreditationDecision(
+            perfil_tipo=tipo, user_id=p.user_id, company_id=p.company_id,
+            decision=decision, estado_previo=estado_previo or '',
+            estado_nuevo=p.status or '', motivo=(motivo or '')[:2000],
+            decidido_por=(quien or '')[:200], admin_user_id=admin_user_id))
+        db.commit()
+    except Exception as e:
+        # El estado ya quedo guardado y notificado. Que falle el registro
+        # historico no puede deshacer una decision ya comunicada.
+        db.rollback()
+        print(f'[acreditacion] no se pudo guardar el historial ({type(e).__name__})')
     print(f'[acreditacion] decision={decision} tipo={tipo} '
           f'user={p.user_id} company={p.company_id} por={quien} '
           f'en={datetime.utcnow().isoformat()}Z notificado={notificado}')
@@ -10595,6 +10777,14 @@ def organizer_register(data: RegisterInput, db: Session = Depends(get_db)):
     db.add(user)
     db.commit()
     db.refresh(user)
+    # ESTA RUTA ANTIGUA DEJABA CUENTAS SIN PERFIL. Pone role='organizer' y
+    # no creaba ningun OrganizerProfile: son las «2 cuentas de organizador
+    # sin perfil» que se midieron en el respaldo de produccion en
+    # noviembre. Desde que la puerta mira la ACREDITACION y no la etiqueta,
+    # eso ya no concede nada —una cuenta sin perfil queda como ciudadana—,
+    # pero deja de haber cuentas a medias: se le crea el perfil de persona,
+    # que es exactamente lo que esta ruta acredita (nada sobre terceros).
+    _perfil_de_organizador(user, db, crear_como_ciudadano=True)
     return {
         'token': make_token(user.id, 'organizer'),
         'user': {'id': user.id, 'name': user.name, 'email': user.email, 'role': 'organizer'},
@@ -10695,57 +10885,39 @@ def search_similar_debate(q: str, country: str = 'CL',
 
 @app.get('/organizers/me/debates')
 def organizer_my_debates(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if user.role not in ('organizer', 'admin'):
-        raise HTTPException(403, 'Organizer role required')
+    _exigir_sesion_de_organizador(user)
     debates = db.query(Debate).filter(Debate.creator_id == user.id).order_by(Debate.created_at.desc()).all()
     return {'debates': [format_debate(d) for d in debates], 'total': len(debates)}
 
 @app.post('/organizers/debates')
 def organizer_create_debate(data: DebateCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if user.role not in ('organizer', 'admin'):
-        raise HTTPException(403, 'Organizer role required')
-    if len(data.options) < 2:
-        raise HTTPException(400, 'At least 2 options required')
-    closes = datetime.fromisoformat(data.closes_at)
-    verify_opens = closes + timedelta(days=1)
-    verify_closes = closes + timedelta(days=data.verify_days)
-    debate = Debate(
-        title=data.title, context=data.context,
-        options=json.dumps(data.options),
-        creator_id=user.id,
-        creator_type=data.creator_type, inst_name=data.inst_name or user.name,
-        debate_type=data.debate_type, scope=data.scope,
-        scope_country=data.scope_country, scope_commune=data.scope_commune,
-        target_gender=data.target_gender,
-        target_age_min=data.target_age_min, target_age_max=data.target_age_max,
-        target_se_tiers=getattr(data, 'target_se_tiers', None) or 'A,B,C,D',
-        # CHANGE-002 — vocabulario de targeting compartido + reglas 5/6.
-        target_professions=getattr(data, 'target_professions', '') or '',
-        target_cargos=getattr(data, 'target_cargos', '') or '',
-        target_company_sizes=getattr(data, 'target_company_sizes', '') or '',
-        min_per_capita_usd=getattr(data, 'min_per_capita_usd', 0.0) or 0.0,
-        is_closed_list=bool(getattr(data, 'is_closed_list', False)),
-        results_visibility=(getattr(data, 'results_visibility', 'public') or 'public'),
-        income_min_usd=getattr(data, 'income_min_usd', None),
-        income_max_usd=getattr(data, 'income_max_usd', None),
-        category=getattr(data, 'category', 'general') or 'general',
-        closes_at=closes, verify_opens_at=verify_opens, verify_closes_at=verify_closes,
-        vote_counts=json.dumps({opt: 0 for opt in data.options}),
-        follow_up_questions=data.follow_up_questions or '',
-        reward=data.reward or '',
-        option_images=json.dumps(data.option_images or []),
-        cover_image_url=data.cover_image_url or '',
-        is_anonymous=data.is_anonymous,
-    )
-    db.add(debate)
-    db.commit()
-    db.refresh(debate)
-    return {'debate': format_debate(debate), 'message': 'Debate created successfully'}
+    """La ruta que el portal usa para publicar. HOY ES LA MISMA PUERTA.
+
+    HABIA DOS PUERTAS DISTINTAS PARA LO MISMO, y esta era la floja. Mientras
+    /organizer/consultations exigia perfil acreditado y pasaba la consulta
+    por moderacion antes de publicarla, esta comprobaba unicamente que la
+    columna role dijera 'organizer' y publicaba en firme: sin acreditacion
+    y sin moderar. Y es la que llama preferendum_organizer.html, es decir,
+    la unica que se usaba de verdad.
+
+    Combinado con el ascenso automatico de rol que hacia /organizer/register
+    -y que ya no existe-, el camino completo era: crear cuenta con el correo
+    que ya tenias, quedar 'organizer', publicar sin que nadie revisara nada.
+
+    Ahora delega en create_organizer_consultation, de modo que hay UN solo
+    comportamiento. Se conserva la forma de la respuesta que el portal
+    espera (`debate`) y se añade la del otro (`consultation`), para no
+    romper a ningun cliente desplegado.
+    """
+    salida = create_organizer_consultation(data, user, db)
+    consulta = salida.get('consultation')
+    return {'debate': consulta, 'consultation': consulta,
+            'moderation': salida.get('moderation'),
+            'message': salida.get('message', 'Debate created successfully')}
 
 @app.put('/organizers/debates/{debate_id}')
 def organizer_update_debate(debate_id: int, data: DebateCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if user.role not in ('organizer', 'admin'):
-        raise HTTPException(403, 'Organizer role required')
+    _exigir_sesion_de_organizador(user)
     debate = db.query(Debate).filter(Debate.id == debate_id, Debate.creator_id == user.id).first()
     if not debate:
         raise HTTPException(404, 'Debate not found or not owned by you')
@@ -10761,8 +10933,7 @@ def organizer_update_debate(debate_id: int, data: DebateCreate, user: User = Dep
 
 @app.put('/organizers/debates/{debate_id}/close')
 def organizer_close_debate(debate_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if user.role not in ('organizer', 'admin'):
-        raise HTTPException(403, 'Organizer role required')
+    _exigir_sesion_de_organizador(user)
     debate = db.query(Debate).filter(Debate.id == debate_id, Debate.creator_id == user.id).first()
     if not debate:
         raise HTTPException(404, 'Debate not found or not owned by you')
@@ -10772,8 +10943,7 @@ def organizer_close_debate(debate_id: int, user: User = Depends(get_current_user
 
 @app.get('/organizers/debates/{debate_id}/results')
 def organizer_debate_results(debate_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if user.role not in ('organizer', 'admin'):
-        raise HTTPException(403, 'Organizer role required')
+    _exigir_sesion_de_organizador(user)
     debate = db.query(Debate).filter(Debate.id == debate_id, Debate.creator_id == user.id).first()
     if not debate:
         raise HTTPException(404, 'Debate not found or not owned by you')
@@ -10801,8 +10971,7 @@ def organizer_link_sponsor(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    if user.role not in ('organizer', 'admin'):
-        raise HTTPException(403, 'Organizer role required')
+    _exigir_sesion_de_organizador(user)
     debate = db.query(Debate).filter(Debate.id == debate_id, Debate.creator_id == user.id).first()
     if not debate:
         raise HTTPException(404, 'Debate no encontrado o no te pertenece')
@@ -10889,6 +11058,211 @@ def get_cpm_for_country(country_code: str) -> float:
 # cadena que ya usan los organizadores (get_current_user -> rol ->
 # perfil aprobado), espejo exacto de create_organizer_consultation.
 # El onboarding sigue viviendo aparte, en /marketer/register.
+
+# ══════════════════════════════════════════════════════════════════════
+# QUIEN PUEDE CREAR UNA CONSULTA — una sola puerta, dos casos
+# ══════════════════════════════════════════════════════════════════════
+#
+# EL DEFECTO, CONTADO POR JC el 3 de diciembre de 2026: un ciudadano con
+# sesion abierta en Preferendum entraba en CREAR CONSULTA y el portal le
+# volvia a pedir correo y contrasena; al darlos le decia que no tenia
+# cuenta de organizador; y si en cambio pulsaba CREAR CUENTA con esos
+# mismos datos, entraba. Es decir: la unica forma de pasar era darse a si
+# mismo un rol.
+#
+# LA CAUSA, en dos mitades:
+#
+#   · /organizer/login exigia `role in ('organizer','admin')`, asi que un
+#     ciudadano rebotaba en la puerta;
+#   · /organizer/register, al ver que el correo ya existia, hacia
+#     `existing.role = 'organizer'`. La puerta no se abria con una
+#     credencial: se abria cambiandose la etiqueta.
+#
+# Y habia un tercer problema, mas grave, que esto arrastraba: la puerta
+# miraba la ETIQUETA (role) y no la ACREDITACION (el perfil). POST
+# /organizers/debates -la ruta que el portal usa de verdad para publicar-
+# comprobaba unicamente el rol: ni perfil aprobado, ni moderacion. De modo
+# que el camino "crear cuenta -> role=organizer -> publicar" se saltaba
+# entera la verificacion de representacion empresarial.
+#
+# LA REGLA AHORA, y es la misma que rige desde el 1 de noviembre para las
+# organizaciones (ver _estado_inicial_de_perfil):
+#
+#   · CONSULTA CIUDADANA (creator_type='citizen'): la puede crear
+#     cualquier persona con sesion valida. Una persona se representa a si
+#     misma; no hay nada que acreditar. Si no tiene perfil de organizador
+#     todavia, se le crea uno de tipo 'person' —que nace aprobado— en el
+#     acto. No se le cambia el rol, no se le pide otra cuenta, no se le
+#     pide la contrasena otra vez.
+#
+#   · CONSULTA EMPRESARIAL (creator_type='organization'): exige un perfil
+#     de ORGANIZACION acreditado por Preferendum. Sin el, 403 con el
+#     motivo. Representar a una empresa si es una afirmacion sobre un
+#     tercero, y eso lo autoriza un administrador.
+#
+# Ninguno de los dos casos concede permisos administrativos, y ninguno
+# depende ya de que la columna role diga una cosa u otra.
+# QUE CUENTA COMO «CONSULTA CIUDADANA». Por EXCLUSION, nunca por lista
+# blanca, igual que _es_organizacion: solo estos dos valores son una
+# persona preguntando por si misma. Todo lo demas —'organization' y
+# 'company', que usan el portal y las pruebas, 'public' para un organismo,
+# y cualquier valor futuro o desconocido— exige acreditacion.
+#
+# Lo intente primero al reves, comparando con 'organization' a secas, y
+# era un agujero: el portal de pruebas manda 'company' y una consulta
+# empresarial se colaba como ciudadana. Por exclusion, un valor que nadie
+# haya previsto cae del lado seguro.
+_CONSULTAS_DE_PERSONA = ('citizen', 'person')
+
+
+def _exigir_sesion_de_organizador(user: User) -> None:
+    """Gestionar LO PROPIO: listar, editar, cerrar, ver resultados.
+
+    Estas rutas filtran siempre por `Debate.creator_id == user.id`, de modo
+    que la propiedad -no la etiqueta del rol- es lo que decide que se ve.
+    Exigir ademas `role in ('organizer','admin')` no anadia ninguna
+    proteccion y si causaba el problema que JC describio: un ciudadano que
+    publica una consulta ciudadana no podia luego ni listarla ni ver sus
+    resultados, porque su rol seguia siendo 'voter'.
+
+    Lo unico que se exige aqui es sesion valida. La autorizacion efectiva
+    la sigue haciendo el filtro por propietario de cada ruta, que no se
+    toca.
+    """
+    if user is None:
+        raise HTTPException(401, 'Authentication required')
+
+
+def _perfil_de_organizador(user: User, db: Session,
+                           crear_como_ciudadano: bool = False):
+    """El OrganizerProfile del usuario, o None.
+
+    Con `crear_como_ciudadano` se crea en el acto uno de tipo 'person' si
+    falta. Eso NO es una concesion: un perfil de persona nace aprobado
+    desde el 1 de noviembre precisamente porque no acredita ninguna
+    representacion ajena (_estado_inicial_de_perfil). Un perfil de
+    organizacion jamas se crea por esta via.
+    """
+    perfil = db.query(OrganizerProfile).filter(
+        OrganizerProfile.user_id == user.id).first()
+    if perfil or not crear_como_ciudadano:
+        return perfil
+    perfil = OrganizerProfile(
+        user_id=user.id,
+        org_type=_ORG_TYPE_PERSONA,
+        is_supervisor=True,
+        status=_estado_inicial_de_perfil(_ORG_TYPE_PERSONA),
+        company_name='',
+    )
+    db.add(perfil)
+    try:
+        db.commit()
+    except IntegrityError:
+        # CARRERA CONSIGO MISMO. organizer_profiles.user_id es UNIQUE, y
+        # esta creacion ocurre tambien dentro de una LECTURA
+        # (/organizer/status). Dos peticiones simultaneas de la misma
+        # sesion -un doble toque en el movil basta- pueden encontrar las
+        # dos que no hay perfil e intentar insertarlo las dos. La segunda
+        # no es un error: el perfil ya existe, que es lo que se queria.
+        db.rollback()
+        return db.query(OrganizerProfile).filter(
+            OrganizerProfile.user_id == user.id).first()
+    db.refresh(perfil)
+    return perfil
+
+
+def _solicitar_cuenta_empresarial(user: User, db: Session, *, org_type: str,
+                                  company_name: str = '', company_rut: str = '',
+                                  company_web: str = '', cargo: str = '',
+                                  motivo: str = 'solicitud de representacion empresarial'):
+    """Convierte el perfil de una persona en una SOLICITUD empresarial.
+
+    Un solo sitio para esto, porque hay dos formularios que lo piden: el
+    registro (/organizer/register con org_type de organizacion) y el
+    asistente del portal (/organizer/empresa-verify). Antes cada uno hacia
+    una cosa distinta —y el segundo, en realidad, no hacia ninguna: avisaba
+    al jefe del solicitante y nada mas, de modo que el perfil seguia siendo
+    'person' aprobado y la solicitud NUNCA aparecia en la bandeja del
+    administrador. La persona creia haber pedido una cuenta empresarial y
+    no habia nada que revisar.
+
+    Deja el perfil PENDIENTE y sin supervisor: representar a un tercero lo
+    autoriza Preferendum. Devuelve el perfil.
+    """
+    perfil = _perfil_de_organizador(user, db, crear_como_ciudadano=True)
+    if _es_organizacion(perfil.org_type) and perfil.status == 'approved':
+        # Ya acreditada: pedirlo otra vez no puede retirarle el permiso.
+        return perfil
+    perfil.org_type         = org_type
+    perfil.company_name     = company_name or perfil.company_name
+    perfil.company_rut      = company_rut or perfil.company_rut
+    perfil.company_web      = company_web or perfil.company_web
+    perfil.cargo            = cargo or perfil.cargo
+    perfil.is_supervisor    = False
+    perfil.status           = 'pending'
+    perfil.rejection_reason = ''
+    perfil.approved_at      = None
+    db.commit()
+    _notificar_revision_acreditacion(
+        perfil_tipo='organizador', user_id=user.id,
+        company_id=perfil.company_id, company_name=perfil.company_name or '',
+        country=(user.country or ''),
+        tax_id_norm=_norm_tax_id(perfil.company_rut or ''),
+        cargo=perfil.cargo or '',
+        tiene_documento=bool(perfil.cargo_doc_hash), motivo=motivo)
+    return perfil
+
+
+def _autoridad_para_consulta(user: User, db: Session, creator_type: str = 'citizen'):
+    """Devuelve el perfil con el que esta persona publica esta consulta.
+
+    Lanza 403 con el motivo exacto cuando no puede. Es la UNICA puerta:
+    todas las rutas humanas de creacion pasan por aqui, de modo que no
+    queda ninguna que mire solo la etiqueta del rol.
+    """
+    if user is None:
+        raise HTTPException(401, 'Authentication required')
+    if _es_administrador(user, db):
+        return None
+    es_de_organizacion = ((creator_type or 'citizen').strip().lower()
+                          not in _CONSULTAS_DE_PERSONA)
+
+    if not es_de_organizacion:
+        # Consulta ciudadana: basta tener sesion. Se reutiliza la del
+        # portal de Preferendum; no se pide nada mas.
+        perfil = _perfil_de_organizador(user, db, crear_como_ciudadano=True)
+        # UNA SUSPENSION EMPRESARIAL NO SILENCIA A LA PERSONA.
+        #
+        # El perfil es uno solo, asi que al suspender la acreditacion de
+        # una empresa el mismo registro quedaba 'suspended' y la persona
+        # perdia tambien el derecho a abrir una consulta ciudadana. Eso
+        # confunde dos cosas distintas: retirar una REPRESENTACION -porque
+        # los antecedentes no se sostienen, o porque esa persona ya no
+        # representa a esa empresa- no es sancionar a un ciudadano.
+        #
+        # Asi que la suspension de un perfil de ORGANIZACION cierra lo
+        # empresarial y deja intacta la voz ciudadana. La suspension de un
+        # perfil de PERSONA -que es una sancion sobre la persona- si cierra
+        # las dos, porque ahi no hay nada que separar.
+        if perfil.status == 'suspended' and not _es_organizacion(perfil.org_type):
+            raise HTTPException(403, 'Tu cuenta está suspendida')
+        return perfil
+
+    # Consulta en nombre de una empresa u organismo.
+    perfil = _perfil_de_organizador(user, db)
+    if not perfil or not _es_organizacion(perfil.org_type):
+        raise HTTPException(403,
+            'Para publicar una consulta en nombre de una empresa u organismo '
+            'necesitas una cuenta empresarial acreditada. Solicítala desde '
+            'CREAR CONSULTA → Empresa.')
+    if perfil.status == 'suspended':
+        raise HTTPException(403, 'Tu cuenta empresarial está suspendida')
+    if perfil.status != 'approved':
+        raise HTTPException(403,
+            'Tu cuenta empresarial está pendiente de aprobación por '
+            'Preferendum. Te avisaremos en cuanto se revise tu solicitud.')
+    return perfil
+
 
 def _require_campaign_authority(user: User, db: Session) -> Optional[MarketerProfile]:
     """Identidad + autoridad para operar campanas reales.
@@ -11422,11 +11796,22 @@ class OrganizerRegisterFullInput(BaseModel):
 def organizer_register_v2(data: OrganizerRegisterFullInput, bg: BackgroundTasks, db: Session = Depends(get_db)):
     existing = db.query(User).filter(func.lower(User.email) == func.lower(data.email)).first()
     if existing:
-        # Citizen trying to become organizer — verify password then upgrade role
+        # Un ciudadano que YA tiene cuenta. Aqui no se crea otra ni se
+        # cambia la que tiene: se comprueba su contrasena y se le asegura
+        # el perfil que corresponda.
         if not bcrypt.checkpw(data.password.encode(), existing.password.encode()):
             raise HTTPException(400, 'Ya tienes cuenta — usa tu contraseña de ciudadano')
-        existing.role = 'organizer'
-        db.commit()
+        # EL ASCENSO DE ROL ERA LA PUERTA TRASERA. Esta linea decia
+        # `existing.role = 'organizer'`, de modo que cualquiera con su
+        # propia contrasena se concedia a si mismo un rol distinto del que
+        # le habia dado Preferendum. Era, literalmente, el paso que JC
+        # describio: «si selecciono Crear Cuenta e ingreso mis datos,
+        # consigo entrar».
+        #
+        # Ya no hace falta para nada: lo que decide si alguien puede
+        # publicar es su PERFIL (y su estado de acreditacion), no la
+        # etiqueta. Quitarla cierra la via de autoconcesion sin quitarle
+        # ninguna capacidad real a nadie.
         profile = db.query(OrganizerProfile).filter(OrganizerProfile.user_id == existing.id).first()
         if not profile:
             # OPCION A — esta rama (un ciudadano que ya tiene cuenta y
@@ -11447,6 +11832,21 @@ def organizer_register_v2(data: OrganizerRegisterFullInput, bg: BackgroundTasks,
                 company_name=data.company_name or '',
             )
             db.add(profile); db.commit()
+        elif (_es_organizacion(data.org_type or 'person')
+              and not _es_organizacion(profile.org_type)):
+            # UN CIUDADANO QUE AHORA PIDE REPRESENTAR A UNA EMPRESA.
+            #
+            # Antes esta rama no existia, y con el perfil de persona ya
+            # creado la solicitud se perdia en silencio: el formulario
+            # respondia bien, el perfil seguia siendo 'person' aprobado, y
+            # nunca aparecia en la bandeja del administrador.
+            profile = _solicitar_cuenta_empresarial(
+                existing, db, org_type=data.org_type,
+                company_name=data.company_name or '',
+                company_rut=data.company_rut or '',
+                company_web=data.company_web or '',
+                cargo=data.cargo or '',
+                motivo='ciudadano solicita representacion empresarial')
         token = make_token(existing.id, existing.role)
         return {'token': token, 'user': {'id': existing.id, 'name': existing.name, 'email': existing.email, 'role': existing.role}, 'profile': {'status': profile.status if profile else 'approved'}}
 
@@ -11597,15 +11997,26 @@ def organizer_login_v2(data: LoginInput, db: Session = Depends(get_db)):
     if not user or not bcrypt.checkpw(data.password.encode(), user.password.encode()):
         raise HTTPException(401, 'Credenciales inválidas')
     is_demo = _is_full_demo_account(user.email)
-    if user.role not in ('organizer', 'admin') and not is_demo:
-        raise HTTPException(403, 'No tienes cuenta de organizador')
-    # Full-demo accounts only (Google Play Full Review + JC's live demo
-    # account) — never has its stored role changed; see the same note in
-    # /organizers/login and /marketer/login. Any other account still
-    # needs role in ('organizer','admin') in the database exactly as
-    # before, unaffected by this branch.
+    # AQUI REBOTABA EL CIUDADANO. Esta puerta exigia
+    # `role in ('organizer','admin')` y devolvia «No tienes cuenta de
+    # organizador» a una persona que SI tiene cuenta en Preferendum y que
+    # tiene todo el derecho a abrir una consulta ciudadana. Como la unica
+    # forma de salir del rebote era Crear Cuenta -que entonces se ascendia
+    # el rol a si misma-, la puerta no protegia nada: solo obligaba a dar
+    # un rodeo.
+    #
+    # Entrar ya no decide nada. Lo que se puede PUBLICAR lo decide
+    # _autoridad_para_consulta en el momento de crear: ciudadana, cualquier
+    # sesion; empresarial, perfil de organizacion acreditado. Asi que aqui
+    # basta con que las credenciales sean correctas, y el portal recibe el
+    # estado real de acreditacion en `profile` para pintarlo.
+    #
+    # Al ciudadano sin perfil se le crea el suyo de 'person' -que nace
+    # aprobado porque no acredita ninguna representacion ajena-, para que
+    # /organizer/status tenga algo que responder y el portal no le muestre
+    # el aviso de «cuenta sin perfil acreditado» que no le corresponde.
     effective_role = 'organizer' if is_demo else user.role
-    profile = db.query(OrganizerProfile).filter(OrganizerProfile.user_id == user.id).first()
+    profile = _perfil_de_organizador(user, db, crear_como_ciudadano=True)
     return {
         'token':   make_token(user.id, effective_role),
         'user':    {'id': user.id, 'name': user.name, 'email': user.email, 'role': effective_role,
@@ -11629,6 +12040,12 @@ class EmpresaVerifyInput(BaseModel):
     boss_email:   str
     document_url: str = ''
     consent:      bool = False
+    # Opcionales, para que la solicitud llegue a la revision con los datos
+    # que hacen falta para decidir. Si no vienen se usa 'company', que es
+    # lo que este asistente del portal siempre ha significado.
+    org_type:     str = 'company'
+    company_rut:  str = ''
+    cargo:        str = ''
 
 @app.post('/organizer/empresa-verify')
 def organizer_empresa_verify(
@@ -11637,10 +12054,32 @@ def organizer_empresa_verify(
     user: User = Depends(get_current_user),
     db:   Session = Depends(get_db),
 ):
+    """El asistente de CREAR CONSULTA → Empresa.
+
+    HACIA SOLO MEDIA COSA. Enviaba al jefe del solicitante un correo para
+    que lo autorizara, y ahi acababa: el perfil seguia siendo de persona y
+    aprobado, asi que la solicitud no llegaba a la bandeja de
+    acreditaciones, nadie en Preferendum la revisaba, y el portal dejaba a
+    continuacion crear la consulta empresarial —que luego el servidor
+    rechazaba—. Las dos autorizaciones son distintas y hacen falta las
+    dos: la del jefe acredita el cargo dentro de la empresa; la de
+    Preferendum acredita a la empresa.
+
+    Ahora hace las dos: deja el perfil PENDIENTE y avisa a quien revisa,
+    ademas de mandar el correo al jefe como siempre.
+    """
     if not data.consent:
         raise HTTPException(400, 'Debes aceptar los términos y condiciones')
     if not data.boss_email or '@' not in data.boss_email:
         raise HTTPException(400, 'Correo del jefe inválido')
+
+    perfil = _solicitar_cuenta_empresarial(
+        user, db,
+        org_type=(data.org_type or 'company'),
+        company_name=data.company_name,
+        company_rut=(data.company_rut or data.rut or ''),
+        cargo=data.cargo,
+        motivo='asistente de CREAR CONSULTA / Empresa')
 
     token = hashlib.sha256(
         f'{user.id}-{data.boss_email}-{datetime.utcnow()}'.encode()
@@ -11665,7 +12104,12 @@ def organizer_empresa_verify(
         token            = token,
         role             = 'organizer',
     )
-    return {'ok': True, 'message': 'Solicitud enviada al jefe'}
+    return {'ok': True,
+            'message': ('Solicitud enviada. Tu jefe recibirá un correo para '
+                        'autorizar tu cargo, y Preferendum revisará la '
+                        'acreditación de la empresa.'),
+            'estado': perfil.status,
+            'puede_crear_consultas_empresariales': False}
 
 
 @app.post('/organizer/upload-cargo-doc')
@@ -11779,10 +12223,23 @@ def supervisor_approve(token: str, action: str, db: Session = Depends(get_db),
 
 @app.get('/organizer/status')
 def organizer_status(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """Estado completo de verificación del organizador."""
-    profile = db.query(OrganizerProfile).filter(OrganizerProfile.user_id == user.id).first()
-    if not profile:
-        raise HTTPException(404, 'Perfil de organizador no encontrado')
+    """Estado completo de verificación del organizador.
+
+    DEVUELVE DOS PERMISOS DISTINTOS, no uno. Antes solo existia
+    `can_create_consultations`, atado a que el perfil estuviera aprobado,
+    y el portal lo usaba para decidir si enseñaba «+ Nueva Consulta». Con
+    eso, un ciudadano -que no tiene nada que acreditar- veia la puerta
+    cerrada igual que una empresa sin revisar.
+
+    Ahora se distingue lo que de verdad son dos cosas: publicar una
+    consulta CIUDADANA (puede cualquiera con sesion) y publicar una
+    consulta EMPRESARIAL (exige acreditacion). El portal pinta cada una
+    donde corresponde.
+    """
+    # Al ciudadano sin perfil se le crea el suyo en el acto en vez de
+    # responderle 404: no tiene nada que solicitar, y el 404 obligaba a
+    # pasar por el registro —que es justo el rodeo que habia que quitar—.
+    profile = _perfil_de_organizador(user, db, crear_como_ciudadano=True)
     pending_employees = db.query(AuthorizationRequest).filter(
         AuthorizationRequest.supervisor_email == user.email,
         AuthorizationRequest.status == 'pending'
@@ -11806,43 +12263,40 @@ def organizer_status(user: User = Depends(get_current_user), db: Session = Depen
             'doc':     profile.doc_verified,
         },
         'pending_authorization_requests': pending_employees,
-        'can_create_consultations': profile.status == 'approved',
+        # Consulta ciudadana: basta la sesion. Se conserva el nombre
+        # historico del campo para no romper clientes desplegados.
+        'can_create_consultations': profile.status != 'suspended',
+        # Consulta en nombre de una empresa u organismo: exige acreditacion.
+        'es_cuenta_empresarial': _es_organizacion(profile.org_type),
+        'can_create_company_consultations': (
+            _es_organizacion(profile.org_type) and profile.status == 'approved'),
+        # Si todavia no ha pedido una cuenta empresarial, el portal le
+        # ofrece solicitarla; si ya la pidio, le muestra en que va.
+        'puede_solicitar_cuenta_empresarial': not _es_organizacion(profile.org_type),
+        'estado_solicitud_empresarial': (
+            profile.status if _es_organizacion(profile.org_type) else None),
+        'motivo_rechazo': (profile.rejection_reason or '') if profile.status == 'rejected' else '',
     }
 
 @app.get('/organizer/consultations')
 def list_organizer_consultations(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if user.role not in ('organizer', 'admin'):
-        raise HTTPException(403, 'Organizer role required')
+    _exigir_sesion_de_organizador(user)
     debates = db.query(Debate).filter(Debate.creator_id == user.id).order_by(Debate.created_at.desc()).all()
     return {'consultations': [format_debate(d) for d in debates], 'total': len(debates)}
 
 @app.post('/organizer/consultations')
 def create_organizer_consultation(data: DebateCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if user.role not in ('organizer', 'admin'):
-        raise HTTPException(403, 'Organizer role required')
-
-    # OPCIÓN A, regla 5 — la puerta exige perfil APROBADO.
+    # OPCIÓN A, regla 5 — la puerta exige perfil APROBADO *para las
+    # organizaciones*. Lo que comprobaba esto a mano vive ahora en
+    # _autoridad_para_consulta, que ademas distingue el caso ciudadano: una
+    # persona que se representa a si misma no acredita nada ante nadie y no
+    # necesita, por tanto, ni otro rol ni otra cuenta.
     #
-    # Antes era `if profile and profile.status == …`: si el perfil NO
-    # existía, las dos comprobaciones se saltaban y el usuario creaba
-    # consultas sin ninguna verificación. Era alcanzable por la ruta de alta
-    # antigua `/organizers/register`, que fija role='organizer' y no crea
-    # perfil. Medido en el respaldo de producción: 2 cuentas de organizador
-    # sin perfil.
-    #
-    # Ahora se exige el perfil, igual que ya hacía la puerta de campañas
-    # (_require_campaign_authority). Esto solo afecta a CREAR consultas
-    # nuevas: leer, listar y ver resultados de las que ya existen no pasa
-    # por aquí, así que ninguna cuenta pierde acceso a su información.
-    if user.role != 'admin':
-        profile = db.query(OrganizerProfile).filter(
-            OrganizerProfile.user_id == user.id).first()
-        if not profile:
-            raise HTTPException(403, 'Perfil de organizador requerido')
-        if profile.status == 'suspended':
-            raise HTTPException(403, 'Tu cuenta está suspendida')
-        if profile.status != 'approved':
-            raise HTTPException(403, 'Tu cuenta está pendiente de aprobación')
+    # Lo que NO cambia: una consulta en nombre de una empresa sigue
+    # exigiendo perfil de organizacion aprobado, igual que la puerta de
+    # campañas (_require_campaign_authority). Y esto solo afecta a CREAR:
+    # leer, listar y ver resultados de lo ya existente no pasa por aqui.
+    _autoridad_para_consulta(user, db, data.creator_type)
 
     if len(data.options) < 2:
         raise HTTPException(400, 'At least 2 options required')
@@ -11885,6 +12339,10 @@ def create_organizer_consultation(data: DebateCreate, user: User = Depends(get_c
         reward=data.reward or '',
         option_images=json.dumps(data.option_images or []),
         cover_image_url=data.cover_image_url or '',
+        # Se conserva el anonimato del creador, que solo existia en la otra
+        # ruta de creacion. Al unificar las dos no podia perderse: es la
+        # casilla «publicar de forma anonima» del formulario ciudadano.
+        is_anonymous=data.is_anonymous,
     )
     db.add(debate)
     db.commit()
@@ -11909,8 +12367,7 @@ async def upload_closed_list(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    if user.role not in ('organizer', 'admin'):
-        raise HTTPException(403, 'Organizer role required')
+    _exigir_sesion_de_organizador(user)
     debate = db.query(Debate).filter(Debate.id == debate_id, Debate.creator_id == user.id).first()
     if not debate:
         raise HTTPException(404, 'Consultation not found or not owned by you')
@@ -11950,8 +12407,7 @@ async def upload_closed_list(
 
 @app.get('/organizer/consultations/{consultation_id}/results')
 def get_consultation_results(consultation_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if user.role not in ('organizer', 'admin'):
-        raise HTTPException(403, 'Organizer role required')
+    _exigir_sesion_de_organizador(user)
     debate = db.query(Debate).filter(Debate.id == consultation_id, Debate.creator_id == user.id).first()
     if not debate:
         raise HTTPException(404, 'Consultation not found or not owned by you')
@@ -11971,8 +12427,7 @@ def get_consultation_results(consultation_id: int, user: User = Depends(get_curr
 
 @app.post('/organizer/consultations/{consultation_id}/reward-codes')
 async def upload_reward_codes(consultation_id: int, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if user.role not in ('organizer', 'admin'):
-        raise HTTPException(403, 'Organizer role required')
+    _exigir_sesion_de_organizador(user)
     debate = db.query(Debate).filter(Debate.id == consultation_id, Debate.creator_id == user.id).first()
     if not debate:
         raise HTTPException(404, 'Consultation not found or not owned by you')
@@ -11990,8 +12445,17 @@ async def upload_reward_codes(consultation_id: int, request: Request, user: User
 
 @app.get('/organizer/consultations/{consultation_id}/reward-codes/status')
 def reward_codes_status(consultation_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if user.role not in ('organizer', 'admin'):
-        raise HTTPException(403, 'Organizer role required')
+    _exigir_sesion_de_organizador(user)
+    # ESTA RUTA NO COMPROBABA LA PROPIEDAD. Sus cinco hermanas filtran por
+    # `Debate.creator_id == user.id`; esta contaba los codigos de recompensa
+    # de CUALQUIER consulta con solo poner su id —cuantos premios ofrece un
+    # organizador ajeno y cuantos lleva repartidos—. Visto al revisar los
+    # roles, no buscandolo. Se alinea con las demas.
+    if not _es_administrador(user, db):
+        propia = db.query(Debate).filter(
+            Debate.id == consultation_id, Debate.creator_id == user.id).first()
+        if not propia:
+            raise HTTPException(404, 'Consultation not found or not owned by you')
     total = db.query(DebateRewardCode).filter(DebateRewardCode.debate_id == consultation_id).count()
     remaining = db.query(DebateRewardCode).filter(
         DebateRewardCode.debate_id == consultation_id,
@@ -18009,19 +18473,45 @@ ADMIN_APPROVE_PAGE_HTML = """<!DOCTYPE html>
   .empty { color:#64748B; text-align:center; padding:40px 0; }
   .emp { margin-top:12px; padding:12px; border:1px dashed #334155; border-radius:10px; }
   .msg { font-size:13px; margin-top:10px; line-height:1.5; }
+  .suspend { background:#92400E; color:#fff; }
+  .reactivar { background:#065F46; color:#fff; }
+  .tabs { display:flex; gap:6px; overflow-x:auto; margin:4px 0 12px; padding-bottom:4px; }
+  .tab { background:#10172A; color:#94A3B8; border:1px solid #1E293B; padding:9px 13px;
+         font-size:13px; border-radius:999px; margin:0; white-space:nowrap; }
+  .tab.activa { background:#1D4ED8; color:#fff; border-color:#1D4ED8; }
+  .cuenta { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px; }
+  .cuenta span { background:#10172A; border:1px solid #1E293B; border-radius:8px;
+                 padding:7px 11px; font-size:12px; color:#94A3B8; }
+  .cuenta b { color:#F0F4FF; font-variant-numeric:tabular-nums; }
+  .estado { display:inline-block; font-size:11px; font-weight:700; padding:2px 8px;
+            border-radius:999px; text-transform:uppercase; letter-spacing:.04em; }
+  .e-pending { background:#3B2F0B; color:#FBBF24; }
+  .e-approved { background:#06281C; color:#34D399; }
+  .e-rejected { background:#3B0D0D; color:#F87171; }
+  .e-suspended { background:#3A2410; color:#FB923C; }
+  .hist { border-left:3px solid #1E293B; padding-left:12px; margin-bottom:14px; }
+  .hist .cuando { font-size:12px; color:#64748B; }
 </style>
 </head>
 <body>
-  <h1>Revisión de acreditaciones</h1>
+  <h1>Administración de Preferendum</h1>
   <div class="sub">
-    Acceso con tu sesión de Preferendum y rol administrativo. El navegador no
-    conoce ningún secreto: la autorización la resuelve el servidor en cada
-    petición, y las decisiones piden además un código enviado al correo de tu
-    cuenta. Esta pantalla consulta documentos de identidad, así que nada viaja
-    en la dirección.
+    Acceso con tu sesión de Preferendum, desde una cuenta autorizada. El
+    navegador no conoce ningún secreto: la autorización la resuelve el
+    servidor en cada petición, y las decisiones piden además un código
+    enviado al correo de tu cuenta. Esta pantalla consulta documentos de
+    identidad, así que nada viaja en la dirección.
   </div>
   <div id="quien" class="sub"></div>
-  <button class="refresh" onclick="load()">Ver solicitudes pendientes</button>
+  <div id="contadores" class="cuenta"></div>
+  <div class="tabs" id="tabs">
+    <button class="tab activa" data-estado="pending">Pendientes</button>
+    <button class="tab" data-estado="approved">Aprobadas</button>
+    <button class="tab" data-estado="rejected">Rechazadas</button>
+    <button class="tab" data-estado="suspended">Suspendidas</button>
+    <button class="tab" data-estado="historial">Historial</button>
+  </div>
+  <button class="refresh" onclick="load()">Actualizar</button>
   <div id="list"></div>
 
 <script>
@@ -18056,9 +18546,38 @@ function enganchar() {
     b.onclick = () => {
       const t = b.dataset.tipo, u = parseInt(b.dataset.uid, 10);
       if (b.dataset.acc === 'doc') verDoc(t, u);
+      else if (b.dataset.acc === 'hist') cargarHistorial(u);
+      else if (b.dataset.acc === 'permiso') gestionarPermiso(t, u, b.dataset.accion);
       else decidir(t, u, b.dataset.dec);
     };
   });
+}
+
+// Que pestana se esta viendo. La pantalla ya no es solo «lo pendiente»:
+// un panel que solo muestra la bandeja de entrada no permite responder
+// quien esta acreditado hoy ni por que se rechazo a alguien en marzo.
+let estadoActual = 'pending';
+
+document.getElementById('tabs').addEventListener('click', e => {
+  const b = e.target.closest('.tab');
+  if (!b) return;
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('activa'));
+  b.classList.add('activa');
+  estadoActual = b.dataset.estado;
+  load();
+});
+
+function pinta(estado) {
+  return '<span class="estado e-' + esc(estado) + '">' + esc(estado) + '</span>';
+}
+
+async function pintarContadores(c) {
+  if (!c) return;
+  const el = document.getElementById('contadores');
+  const fila = (etiqueta, o) => '<span>' + etiqueta + ' · pendientes <b>' + (o.pending || 0)
+    + '</b> · aprobadas <b>' + (o.approved || 0) + '</b> · rechazadas <b>'
+    + (o.rejected || 0) + '</b> · suspendidas <b>' + (o.suspended || 0) + '</b></span>';
+  el.innerHTML = fila('Empresas', c.organizador || {}) + fila('Anunciantes', c.anunciante || {});
 }
 
 async function load() {
@@ -18068,26 +18587,35 @@ async function load() {
       + 'Preferendum con tu cuenta de administrador y vuelve a esta pantalla.</div>';
     return;
   }
+  if (estadoActual === 'historial') return cargarHistorial();
   lista.innerHTML = '<div class="empty">Cargando…</div>';
   let d;
   try {
-    const r = await fetch('/admin/accreditation/pending', { headers: cab() });
+    const r = await fetch('/admin/accreditation/solicitudes?estado='
+                          + encodeURIComponent(estadoActual), { headers: cab() });
     if (r.status === 403 || r.status === 401) {
-      lista.innerHTML = '<div class="empty">Tu cuenta no tiene rol '
-        + 'administrativo. Esta pantalla es exclusiva de administradores '
-        + 'autorizados.</div>';
+      lista.innerHTML = '<div class="empty">Tu cuenta no está autorizada para '
+        + 'la administración de Preferendum.</div>';
       return;
     }
     if (!r.ok) { lista.innerHTML = '<div class="empty">Error ' + r.status + '</div>'; return; }
     d = await r.json();
   } catch (e) { lista.innerHTML = '<div class="empty">Sin conexión.</div>'; return; }
-  const ps = d.pendientes || [];
-  if (!ps.length) { lista.innerHTML = '<div class="empty">No hay solicitudes pendientes.</div>'; return; }
+  pintarContadores(d.contadores);
+  const ps = d.solicitudes || [];
+  if (!ps.length) {
+    lista.innerHTML = '<div class="empty">No hay solicitudes en este estado.</div>';
+    return;
+  }
   lista.innerHTML = ps.map(p => {
     const id = p.tipo + '-' + p.user_id;
     const identificada = !!p.company_id;
+    const pendiente = p.estado === 'pending';
+    const aprobada  = p.estado === 'approved';
+    const suspendida = p.estado === 'suspended';
     return '<div class="card" id="c-' + id + '">'
-      + '<div class="name">' + esc(p.razon_social_declarada || '(sin razón social)') + '</div>'
+      + '<div class="name">' + esc(p.razon_social_declarada || '(sin razón social)')
+      + ' ' + pinta(p.estado) + '</div>'
       + '<div class="meta">'
       +   esc(p.tipo) + ' · user ' + p.user_id + ' · ' + esc(p.org_type || '') + '<br>'
       +   'Cargo declarado: ' + esc(p.cargo || '(sin dato)') + '<br>'
@@ -18096,35 +18624,135 @@ async function load() {
               + (p.identificacion_verificada
                    ? ' <span class="ok">(identificación verificada)</span>'
                    : ' <span class="warn">(sin verificar)</span>')
-            : '<span class="warn">Empresa SIN identificar: completa los datos abajo '
-              + 'tras revisar los antecedentes.</span>') + '<br>'
+            : '<span class="warn">Empresa SIN identificar'
+              + (pendiente ? ': completa los datos abajo tras revisar los antecedentes.' : '.')
+              + '</span>') + '<br>'
       +   'Verificaciones: ' + marca(p.verificaciones.rut) + ' identificación tributaria &nbsp; '
       +   marca(p.verificaciones.dominio) + ' dominio &nbsp; '
       +   marca(p.verificaciones.web) + ' sitio web<br>'
       +   'Documento de cargo: ' + (p.tiene_documento_de_cargo
             ? '<span class="ok">adjuntado</span>' : '<span class="warn">NO adjuntado</span>')
+      +   (p.solicitado_en ? '<br>Solicitado: ' + esc(String(p.solicitado_en).slice(0, 16).replace('T', ' ')) : '')
+      +   (p.aprobado_en ? '<br>Aprobado: ' + esc(String(p.aprobado_en).slice(0, 16).replace('T', ' ')) : '')
+      +   (p.motivo ? '<br>Motivo registrado: ' + esc(p.motivo) : '')
       + '</div>'
       + (p.tiene_documento_de_cargo
           ? '<button class="doc" data-acc="doc" data-tipo="' + esc(p.tipo)
             + '" data-uid="' + p.user_id + '">Ver documento</button>'
           : '')
-      + (identificada ? '' :
+      + '<button class="info" data-acc="hist" data-tipo="' + esc(p.tipo)
+        + '" data-uid="' + p.user_id + '">Historial</button>'
+      + ((pendiente && !identificada) ?
           '<div class="emp">'
           + '<label>País</label><input id="pais-' + id + '" placeholder="CL">'
           + '<label>Identificación tributaria o registral</label>'
           + '<input id="rut-' + id + '" placeholder="76.123.456-7">'
           + '<label>Razón social comprobada</label>'
           + '<input id="razon-' + id + '" value="' + esc(p.razon_social_declarada || '') + '">'
-          + '</div>')
-      + '<label>Motivo (se le comunica al solicitante)</label>'
-      + '<textarea id="motivo-' + id + '" rows="2"></textarea>'
-      + boton('approve', p, 'approved',  'Aprobar')
-      + boton('reject',  p, 'rejected',  'Rechazar')
-      + boton('info',    p, 'more_info', 'Pedir antecedentes')
+          + '</div>' : '')
+      + (pendiente || aprobada || suspendida
+          ? '<label>Motivo (se le comunica al solicitante)</label>'
+            + '<textarea id="motivo-' + id + '" rows="2"></textarea>'
+          : '')
+      + (pendiente
+          ? boton('approve', p, 'approved',  'Aprobar')
+            + boton('reject',  p, 'rejected',  'Rechazar')
+            + boton('info',    p, 'more_info', 'Pedir antecedentes')
+          : '')
+      // Gestionar un permiso YA concedido. Antes no habia forma de
+      // retirarlo desde aqui: una vez aprobada, una cuenta solo se podia
+      // tocar a mano en la base de datos.
+      + (aprobada
+          ? '<button class="suspend" data-acc="permiso" data-tipo="' + esc(p.tipo)
+            + '" data-uid="' + p.user_id + '" data-accion="suspender">Suspender permiso</button>'
+          : '')
+      + (suspendida
+          ? '<button class="reactivar" data-acc="permiso" data-tipo="' + esc(p.tipo)
+            + '" data-uid="' + p.user_id + '" data-accion="reactivar">Reactivar permiso</button>'
+          : '')
       + '<div class="msg" id="msg-' + id + '"></div>'
       + '</div>';
   }).join('');
   enganchar();
+}
+
+async function cargarHistorial(userId) {
+  const lista = document.getElementById('list');
+  lista.innerHTML = '<div class="empty">Cargando historial…</div>';
+  try {
+    const r = await fetch('/admin/accreditation/historial'
+                          + (userId ? '?user_id=' + userId : ''), { headers: cab() });
+    if (!r.ok) {
+      lista.innerHTML = '<div class="empty">No se pudo leer el historial ('
+        + r.status + ').</div>';
+      return;
+    }
+    const d = await r.json();
+    const ds = d.decisiones || [];
+    if (!ds.length) {
+      lista.innerHTML = '<div class="empty">Todavía no hay decisiones registradas'
+        + (userId ? ' para esta cuenta' : '') + '.</div>';
+      return;
+    }
+    lista.innerHTML = '<div class="card">'
+      + (userId ? '<div class="name">Historial de la cuenta ' + userId + '</div>' : '')
+      + ds.map(x => '<div class="hist">'
+          + '<div><b>' + esc(x.decision) + '</b> ' + pinta(x.estado_nuevo || '')
+          + ' <span class="no">(antes: ' + esc(x.estado_previo || '—') + ')</span></div>'
+          + '<div class="meta">' + esc(x.tipo) + ' · user ' + x.user_id
+          + (x.company_id ? ' · empresa ' + x.company_id : '') + '<br>'
+          + 'Decidió: ' + esc(x.decidido_por || '(sin dato)')
+          + (x.motivo ? '<br>Motivo: ' + esc(x.motivo) : '') + '</div>'
+          + '<div class="cuando">' + esc(String(x.fecha || '').slice(0, 19).replace('T', ' ')) + '</div>'
+          + '</div>').join('')
+      + '<div class="msg">' + esc(d.nota || '') + '</div>'
+      + '</div>';
+  } catch (e) { lista.innerHTML = '<div class="empty">Sin conexión.</div>'; }
+}
+
+async function gestionarPermiso(tipo, userId, accion) {
+  const id = tipo + '-' + userId;
+  const msg = document.getElementById('msg-' + id);
+  const motivo = ((document.getElementById('motivo-' + id) || {}).value || '').trim();
+  if (accion === 'suspender' && !motivo) {
+    msg.innerHTML = '<span class="warn">Escribe el motivo: retirar un permiso '
+      + 'concedido tiene que quedar explicado.</span>';
+    return;
+  }
+  const cuerpo = { tipo: tipo, user_id: userId, accion: accion, motivo: motivo };
+  msg.textContent = 'Enviando código de confirmación a tu correo…';
+  try {
+    const rc = await fetch('/admin/accreditation/request-code',
+                           { method: 'POST', headers: cab() });
+    const dc = await rc.json();
+    if (!rc.ok) { msg.innerHTML = '<span class="warn">' + esc(dc.detail || 'No se pudo pedir el código') + '</span>'; return; }
+    if (dc.requiere_codigo) {
+      if (!dc.enviado) {
+        msg.innerHTML = '<span class="warn">No se pudo enviar el código a tu correo, '
+          + 'así que no se envía el cambio.</span>';
+        return;
+      }
+      const codigo = prompt('Escribe el código que acabamos de enviar a tu correo:');
+      if (!codigo) { msg.textContent = 'Cancelado.'; return; }
+      cuerpo.codigo_verificacion = codigo.trim();
+    }
+  } catch (e) { msg.textContent = 'Sin conexión.'; return; }
+  msg.textContent = 'Enviando…';
+  try {
+    const r = await fetch('/admin/accreditation/permiso', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, cab()),
+      body: JSON.stringify(cuerpo)
+    });
+    const d = await r.json();
+    if (!r.ok) { msg.innerHTML = '<span class="warn">' + esc(d.detail || ('Error ' + r.status)) + '</span>'; return; }
+    msg.innerHTML = '<span class="ok">Estado: ' + esc(d.estado) + '</span> · '
+      + esc(d.decidido_por)
+      + '<br>' + (d.notificado_al_solicitante
+                   ? 'Se notificó al titular por correo.'
+                   : '<span class="warn">No se pudo notificar por correo (el cambio sí quedó guardado).</span>');
+    setTimeout(load, 1800);
+  } catch (e) { msg.textContent = 'Sin conexión.'; }
 }
 
 async function verDoc(tipo, userId) {
@@ -18222,8 +18850,10 @@ async function decidir(tipo, userId, decision) {
     if (!r.ok) { document.getElementById('quien').textContent = 'Sesión no válida.'; return; }
     const d = await r.json();
     document.getElementById('quien').textContent = d.is_admin
-      ? ('Sesión administrativa: ' + d.name + ' · ' + d.email)
-      : ('Tu cuenta (' + d.email + ') no tiene rol administrativo.');
+      ? ('Sesión administrativa: ' + d.name + ' · ' + d.email + ' · cuenta ' + d.id)
+      : ('Tu cuenta (' + d.email + ', id ' + d.id + ') no está autorizada para la '
+         + 'administración de Preferendum.');
+    if (d.is_admin) load();
   } catch (e) { /* la lista lo dira */ }
 })();
 
@@ -20681,11 +21311,14 @@ def _es_sesion_administrativa(authorization, db) -> User:
     if not uid:
         return None
     u = db.query(User).filter(User.id == int(uid)).first()
-    # A PROPOSITO se mira el rol de la BASE, no el del token.
-    # get_current_user deja que el rol del token sobrescriba el de la base
-    # (un override para impersonar en pruebas). Para la administracion de
-    # acreditaciones eso no vale: la autoridad es la fila del usuario.
-    return u if (u and u.role == 'admin') else None
+    # A PROPOSITO no se mira NADA del token mas que a quien identifica.
+    #
+    # El token dice un rol, y ese rol se aplica en memoria para impersonar
+    # en pruebas (ver get_current_user). Para la administracion general eso
+    # no vale: la autoridad sale de la fila del usuario contrastada con la
+    # lista nominal de PREFY_ADMIN_ACCOUNTS, las dos cosas en el servidor.
+    # Que el navegador -o el token- diga otra cosa no cambia nada.
+    return u if _es_administrador(u) else None
 
 
 def _require_admin_access(authorization: str = Header(None),
@@ -20831,6 +21464,208 @@ def admin_acreditaciones_pendientes(_admin=Depends(_require_admin_access),
                      'uno; no viajan en este listado ni en ningun correo.')}
 
 
+# ══════════════════════════════════════════════════════════════════════
+# PANEL DE ADMINISTRACION GENERAL — lo que faltaba para poder gobernarlo
+# ══════════════════════════════════════════════════════════════════════
+#
+# Ya existian las tres piezas para DECIDIR: ver lo pendiente, abrir un
+# documento y aprobar o rechazar con segundo factor. Faltaba lo que hace
+# que eso sea un panel y no un boton: ver tambien lo ya resuelto, contar
+# cuanto hay, poder retirar un permiso concedido y poder responder, meses
+# despues, quien decidio que y por que.
+#
+# Todas estas rutas pasan por _require_admin_access, igual que las que ya
+# existian: conocer la URL no concede nada, y un ciudadano o un
+# representante empresarial con sesion valida recibe 403.
+def _resumen_de_perfil(p, Perfil, db, con_motivo=False):
+    """Lo minimo para decidir o auditar. Nunca documentos ni datos
+    personales del solicitante -ni correo, ni telefono, ni su RUT-."""
+    emp = (db.query(Company).filter(Company.id == p.company_id).first()
+           if p.company_id else None)
+    ficha = {
+        'tipo': 'organizador' if Perfil is OrganizerProfile else 'anunciante',
+        'user_id': p.user_id,
+        'estado': p.status,
+        'org_type': p.org_type,
+        'es_organizacion': _es_organizacion(p.org_type),
+        'cargo': p.cargo or '',
+        'company_id': p.company_id,
+        'razon_social_declarada': p.company_name or '',
+        'empresa_identificada': bool(emp),
+        'pais': emp.country if emp else '',
+        'identificacion': emp.tax_id_norm if emp else '',
+        'identificacion_verificada': bool(emp.verified_tax_id) if emp else False,
+        'verificaciones': {
+            'rut': bool(p.rut_verified), 'dominio': bool(p.domain_verified),
+            'web': bool(p.web_verified), 'doc': bool(p.doc_verified),
+        },
+        'tiene_documento_de_cargo': bool(p.cargo_doc_hash),
+        'solicitado_en': p.created_at.isoformat() if p.created_at else None,
+        'aprobado_en': p.approved_at.isoformat() if p.approved_at else None,
+    }
+    if con_motivo:
+        ficha['motivo'] = p.rejection_reason or ''
+    return ficha
+
+
+_ESTADOS_DE_ACREDITACION = ('pending', 'approved', 'rejected', 'suspended')
+
+
+@app.get('/admin/accreditation/solicitudes')
+def admin_acreditacion_solicitudes(estado: str = 'pending', tipo: str = '',
+                                   limite: int = 200,
+                                   _admin=Depends(_require_admin_access),
+                                   db: Session = Depends(get_db)):
+    """SOLO LECTURA — solicitudes por estado, con los contadores.
+
+    `estado`: pending | approved | rejected | suspended | todas.
+    `tipo`  : organizador | anunciante | (vacio = las dos).
+
+    Los contadores vienen SIEMPRE, sea cual sea el filtro, porque lo
+    primero que hay que saber al abrir el panel es cuanto hay esperando.
+    """
+    estado = (estado or 'pending').strip().lower()
+    tipo = (tipo or '').strip().lower()
+    if estado not in _ESTADOS_DE_ACREDITACION + ('todas',):
+        raise HTTPException(422, f'estado debe ser uno de '
+                                 f'{", ".join(_ESTADOS_DE_ACREDITACION)} o todas')
+    if tipo and tipo not in ('organizador', 'anunciante'):
+        raise HTTPException(422, "tipo debe ser 'organizador' o 'anunciante'")
+    limite = max(1, min(int(limite or 200), 500))
+
+    perfiles = [('organizador', OrganizerProfile), ('anunciante', MarketerProfile)]
+    if tipo:
+        perfiles = [x for x in perfiles if x[0] == tipo]
+
+    contadores = {'organizador': {}, 'anunciante': {}, 'total_pendientes': 0}
+    for nombre, Perfil in (('organizador', OrganizerProfile),
+                           ('anunciante', MarketerProfile)):
+        for e in _ESTADOS_DE_ACREDITACION:
+            n = db.query(Perfil).filter(Perfil.status == e).count()
+            contadores[nombre][e] = n
+            if e == 'pending':
+                contadores['total_pendientes'] += n
+
+    salida = []
+    for _nombre, Perfil in perfiles:
+        q = db.query(Perfil)
+        if estado != 'todas':
+            q = q.filter(Perfil.status == estado)
+        for p in q.order_by(Perfil.id.desc()).limit(limite).all():
+            salida.append(_resumen_de_perfil(p, Perfil, db, con_motivo=True))
+    salida.sort(key=lambda f: (f['solicitado_en'] or ''), reverse=True)
+
+    return {'ok': True, 'estado': estado, 'tipo': tipo or 'todas',
+            'solicitudes': salida, 'total': len(salida),
+            'contadores': contadores,
+            'nota': ('Solo lectura. Los documentos se consultan por '
+                     '/admin/accreditation/document, de uno en uno; no viajan '
+                     'en este listado.')}
+
+
+@app.get('/admin/accreditation/historial')
+def admin_acreditacion_historial(user_id: int = 0, tipo: str = '',
+                                 limite: int = 100,
+                                 _admin=Depends(_require_admin_access),
+                                 db: Session = Depends(get_db)):
+    """SOLO LECTURA — el historial de decisiones, la mas reciente primero.
+
+    Sin `user_id` devuelve las ultimas decisiones de todo el sistema; con
+    `user_id`, la trayectoria completa de ese solicitante.
+    """
+    tipo = (tipo or '').strip().lower()
+    if tipo and tipo not in ('organizador', 'anunciante'):
+        raise HTTPException(422, "tipo debe ser 'organizador' o 'anunciante'")
+    limite = max(1, min(int(limite or 100), 500))
+    q = db.query(AccreditationDecision)
+    if user_id:
+        q = q.filter(AccreditationDecision.user_id == int(user_id))
+    if tipo:
+        q = q.filter(AccreditationDecision.perfil_tipo == tipo)
+    filas = q.order_by(AccreditationDecision.id.desc()).limit(limite).all()
+    return {'ok': True, 'total': len(filas), 'decisiones': [{
+        'id': f.id, 'tipo': f.perfil_tipo, 'user_id': f.user_id,
+        'company_id': f.company_id, 'decision': f.decision,
+        'estado_previo': f.estado_previo, 'estado_nuevo': f.estado_nuevo,
+        'motivo': f.motivo or '', 'decidido_por': f.decidido_por or '',
+        'admin_user_id': f.admin_user_id,
+        'fecha': f.created_at.isoformat() + 'Z' if f.created_at else None,
+    } for f in filas],
+        'nota': ('El historial empieza el dia que se habilito: las decisiones '
+                 'anteriores solo quedaron en el log del servidor.')}
+
+
+@app.post('/admin/accreditation/permiso')
+def admin_acreditacion_permiso(body: dict,
+                               _admin=Depends(_require_admin_access),
+                               db: Session = Depends(get_db)):
+    """Gestionar un permiso YA CONCEDIDO: suspenderlo o reactivarlo.
+
+    Cuerpo: {tipo, user_id, accion: suspender|reactivar, motivo,
+             codigo_verificacion}
+
+    Es la otra mitad de aprobar. Hasta ahora un permiso concedido no tenia
+    marcha atras desde el panel: si una empresa acreditada dejaba de serlo
+    -cambio de representante, antecedentes que resultan falsos- no habia
+    forma de retirarselo sin tocar la base a mano.
+
+    Pasa por la MISMA funcion que aprobar y rechazar, de modo que queda
+    notificado, registrado en el historial y sujeto al mismo segundo
+    factor. No se borra nada: suspender es reversible.
+    """
+    tipo = (body or {}).get('tipo')
+    user_id = (body or {}).get('user_id')
+    accion = ((body or {}).get('accion') or '').strip().lower()
+    motivo = ((body or {}).get('motivo') or '').strip()
+    if tipo not in ('organizador', 'anunciante'):
+        raise HTTPException(422, "tipo debe ser 'organizador' o 'anunciante'")
+    if accion not in ('suspender', 'reactivar'):
+        raise HTTPException(422, "accion debe ser 'suspender' o 'reactivar'")
+    if accion == 'suspender' and not motivo:
+        raise HTTPException(422, 'Retirar un permiso exige un motivo')
+    _exigir_segunda_verificacion(_admin, (body or {}).get('codigo_verificacion'), db)
+
+    Perfil = OrganizerProfile if tipo == 'organizador' else MarketerProfile
+    p = db.query(Perfil).filter(Perfil.user_id == user_id).first()
+    if not p:
+        raise HTTPException(404, 'Perfil no encontrado')
+    if accion == 'suspender' and p.status != 'approved':
+        raise HTTPException(409, 'Solo se suspende un permiso concedido; '
+                                 f'este perfil esta en estado {p.status}')
+    if accion == 'reactivar' and p.status != 'suspended':
+        raise HTTPException(409, 'Solo se reactiva un permiso suspendido; '
+                                 f'este perfil esta en estado {p.status}')
+
+    quien = ((body or {}).get('decidido_por') or 'admin').strip()
+    if _admin is not None:
+        quien = f'{_admin.name or "admin"} (user {_admin.id})'
+    decision = 'suspended' if accion == 'suspender' else 'approved'
+    estado, notificado = _aplicar_decision_acreditacion(
+        db, Perfil, p, decision, motivo, quien,
+        admin_user_id=(_admin.id if _admin is not None else None))
+    return {'ok': True, 'tipo': tipo, 'user_id': user_id, 'accion': accion,
+            'estado': estado, 'notificado_al_solicitante': notificado,
+            'decidido_por': quien, 'motivo': p.rejection_reason or ''}
+
+
+@app.get('/admin/accreditation/quien-soy')
+def admin_acreditacion_quien_soy(_admin=Depends(_require_admin_access)):
+    """Comprobacion de identidad del panel.
+
+    Sirve para responder, sin tocar la base, a la pregunta «¿esta cuenta
+    es la que esta autorizada?». Devuelve el id y el correo de la sesion
+    administrativa que acaba de pasar la puerta, y si la autorizacion vino
+    de la lista nominal o del rol historico.
+    """
+    if _admin is None:
+        return {'ok': True, 'via': 'cabecera', 'user_id': None, 'email': None,
+                'lista_nominal_configurada': _hay_lista_administrativa()}
+    return {'ok': True, 'via': 'sesion', 'user_id': _admin.id,
+            'email': _admin.email, 'nombre': _admin.name or '',
+            'lista_nominal_configurada': _hay_lista_administrativa(),
+            'cuentas_autorizadas': len(_cuentas_administrativas())}
+
+
 @app.get('/admin/accreditation/document')
 def admin_acreditacion_documento(tipo: str, user_id: int,
                                  _admin=Depends(_require_admin_access),
@@ -20955,7 +21790,8 @@ def admin_acreditacion_decidir(body: dict,
         p.company_id = empresa_resuelta.id
 
     _estado, _notificado = _aplicar_decision_acreditacion(
-        db, Perfil, p, decision, motivo, quien)
+        db, Perfil, p, decision, motivo, quien,
+        admin_user_id=(_admin.id if _admin is not None else None))
     salida = {'ok': True, 'tipo': tipo, 'user_id': user_id,
               'notificado_al_solicitante': _notificado,
               'decision': decision, 'estado': p.status,

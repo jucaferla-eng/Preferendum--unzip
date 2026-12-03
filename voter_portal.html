@@ -743,6 +743,17 @@ html,body{max-width:100%;overflow-x:hidden;overscroll-behavior-y:contain;}
         <div id="notify-save-msg" style="font-size:12px;margin-bottom:8px;"></div>
         <button class="btn" onclick="saveMyNotificationPrefs()" style="width:100%;">Guardar preferencia</button>
       </div>
+      <!-- ADMINISTRACION GENERAL. Oculta por omision y revelada SOLO si el
+           servidor dice que esta sesion esta autorizada (/auth/me →
+           is_admin, que consulta la misma funcion que la puerta). Un
+           ciudadano, un representante empresarial o un anunciante no la
+           ven; y si forzaran la URL en su navegador recibirian 403. -->
+      <div class="detail-card" style="margin-top:12px;display:none;border:1.5px solid #1a2f5e;" id="admin-card">
+        <div style="font-size:14px;font-weight:600;color:#060810;margin-bottom:4px;">Administración</div>
+        <div style="font-size:12px;color:#7a7570;margin-bottom:4px;">Solicitudes de cuentas empresariales y publicitarias: revisar antecedentes, aprobar, rechazar y consultar el historial de decisiones.</div>
+        <div style="font-size:12px;color:#1a2f5e;font-weight:600;margin-bottom:12px;" id="admin-pendientes">&nbsp;</div>
+        <a class="btn" href="/admin/approve" style="width:100%;box-sizing:border-box;display:block;text-align:center;text-decoration:none;">Abrir administración →</a>
+      </div>
       <div class="detail-card" style="margin-top:12px;">
         <div style="font-size:14px;font-weight:600;color:#060810;margin-bottom:4px;">Seguridad y reportes</div>
         <div style="font-size:12px;color:#7a7570;margin-bottom:12px;">Consulta nuestros estándares de seguridad infantil o reporta un problema, sin salir de la app.</div>
@@ -1732,6 +1743,41 @@ function aplicarMenuAdministracion(esAdmin) {
     const it = document.getElementById('admin-menu-items');
     if (it) it.style.display = 'none';
   }
+  // LA CABECERA NO BASTA EN EL TELEFONO. En Android e iOS la barra
+  // superior va apretada -marca, idioma, nombre y Salir- y «Administración»
+  // quedaba de ultimo, facil de no ver. Y el sitio donde una persona busca
+  // las opciones de su cuenta es su perfil, que es ademas lo que pidio JC:
+  // «accesible desde el menú de mi cuenta». Asi que la misma puerta se
+  // ofrece tambien ahi, en una tarjeta.
+  //
+  // Esto NO es la proteccion: la proteccion esta en el servidor, que exige
+  // la cuenta autorizada en cada ruta. Aqui solo se evita ofrecer una
+  // puerta que no se puede abrir.
+  const tarjeta = document.getElementById('admin-card');
+  if (tarjeta) tarjeta.style.display = esAdmin ? '' : 'none';
+  if (esAdmin) actualizarPendientesAdministracion();
+}
+
+// Cuantas solicitudes esperan. Si el servidor dice que no, la tarjeta se
+// esconde: el contador es tambien una comprobacion de que la puerta abre.
+async function actualizarPendientesAdministracion() {
+  const n = document.getElementById('admin-pendientes');
+  if (!n) return;
+  try {
+    const r = await fetch(`${API}/admin/accreditation/solicitudes?estado=pending`,
+                          {headers: {'Authorization': 'Bearer ' + token}});
+    if (!r.ok) {
+      const t = document.getElementById('admin-card');
+      if (t) t.style.display = 'none';
+      return;
+    }
+    const d = await r.json();
+    const total = (d.contadores && d.contadores.total_pendientes) || 0;
+    n.textContent = total === 0
+      ? 'No hay solicitudes pendientes.'
+      : (total === 1 ? '1 solicitud pendiente de revisión.'
+                     : total + ' solicitudes pendientes de revisión.');
+  } catch (_) { /* sin red, la tarjeta se queda sin contador */ }
 }
 
 function toggleAdminMenu() {
