@@ -13,6 +13,7 @@ FastAPI, de modo que corre en CI sin levantar nada.
 Lo que NO se simula: la verificacion facial y la de documentos siguen exigidas
 tal cual. Aqui se comprueba que BLOQUEAN, no se les da un atajo.
 """
+import os
 import random
 import string
 import unittest
@@ -105,16 +106,35 @@ class RecorridoBase(unittest.TestCase):
         return em, j['token'], j['user']['id']
 
     def _hacer_administrador(self, user_id):
-        """Concede el rol en la base de pruebas. Nunca toca produccion: la
-        suite corre contra la base desechable de la propia ejecucion."""
+        """Nombra la cuenta como administradora general.
+
+        3 DIC 2026 — antes bastaba con escribir role='admin' en la fila.
+        Desde que JC pidio que la administracion falle cerrada, la unica
+        fuente es la lista nominal PREFY_ADMIN_ACCOUNTS: se nombra la
+        cuenta por id Y correo, que es lo que hara produccion. El rol se
+        sigue poniendo porque otras partes de la suite lo usan.
+
+        Nunca toca produccion: la suite corre contra la base desechable de
+        la propia ejecucion y una variable de entorno de este proceso.
+        """
         s = main.SessionLocal()
         try:
             u = s.query(main.User).filter(main.User.id == user_id).first()
             u.role = 'admin'
             u.email_verified = True
             s.commit()
+            correo = u.email
         finally:
             s.close()
+        self._lista_previa = os.environ.get('PREFY_ADMIN_ACCOUNTS')
+        os.environ['PREFY_ADMIN_ACCOUNTS'] = f'{user_id}:{correo}'
+        self.addCleanup(self._restaurar_lista_administrativa)
+
+    def _restaurar_lista_administrativa(self):
+        if getattr(self, '_lista_previa', None) is None:
+            os.environ.pop('PREFY_ADMIN_ACCOUNTS', None)
+        else:
+            os.environ['PREFY_ADMIN_ACCOUNTS'] = self._lista_previa
 
     def _aprobar_organizador(self, user_id):
         """Deja el perfil en 'approved' directamente en la base desechable.

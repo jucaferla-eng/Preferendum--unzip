@@ -908,12 +908,43 @@ class TestResultsVisibility(Base):
         self.assertEqual(r.status_code, 200, r.text)
 
     def test_R4_restricted_results_allow_admin(self):
+        """3 DIC 2026 — la administracion general ya no es la columna
+        `role`, sino la lista nominal PREFY_ADMIN_ACCOUNTS. La prueba
+        comprueba lo mismo que antes —un administrador ve una consulta
+        restringida— nombrando la cuenta, que es como se configura
+        produccion."""
+        import os
         creator = mk_user(self.db)
         d = mk_debate(self.db, results_visibility='restricted',
                       creator_id=creator.id, status='closed')
         admin = mk_user(self.db, role='admin')
-        r = self.client.get(f'/debates/{d.id}/results', headers=auth(admin))
-        self.assertEqual(r.status_code, 200, r.text)
+        previo = os.environ.get('PREFY_ADMIN_ACCOUNTS')
+        try:
+            os.environ['PREFY_ADMIN_ACCOUNTS'] = f'{admin.id}:{admin.email}'
+            r = self.client.get(f'/debates/{d.id}/results', headers=auth(admin))
+            self.assertEqual(r.status_code, 200, r.text)
+        finally:
+            if previo is None:
+                os.environ.pop('PREFY_ADMIN_ACCOUNTS', None)
+            else:
+                os.environ['PREFY_ADMIN_ACCOUNTS'] = previo
+
+    def test_R4b_restricted_results_deny_a_bare_admin_role(self):
+        """Y la mitad nueva: con la fila diciendo role='admin' pero SIN
+        estar nombrada, no se abre. Era la via por la que un token emitido
+        con rol admin leia cualquier consulta restringida."""
+        import os
+        creator = mk_user(self.db)
+        d = mk_debate(self.db, results_visibility='restricted',
+                      creator_id=creator.id, status='closed')
+        admin = mk_user(self.db, role='admin')
+        previo = os.environ.pop('PREFY_ADMIN_ACCOUNTS', None)
+        try:
+            r = self.client.get(f'/debates/{d.id}/results', headers=auth(admin))
+            self.assertIn(r.status_code, (401, 403, 404), r.text)
+        finally:
+            if previo is not None:
+                os.environ['PREFY_ADMIN_ACCOUNTS'] = previo
 
     def test_R6_vote_first_gate_is_separate_from_visibility(self):
         """On a LIVE restricted consultation the creator passes the

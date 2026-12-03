@@ -350,6 +350,222 @@ class TestB_LaEmpresaExigeAcreditacion(Base):
 
 
 # ══════════════════════════════════════════════════════════════════════
+# B bis. NADIE FIRMA EN NOMBRE DE OTRO
+# ══════════════════════════════════════════════════════════════════════
+#
+# Señalado por JC: no basta con decidir quien puede PUBLICAR una consulta
+# empresarial; hay que impedir tambien que una consulta se MODIFIQUE para
+# representar a otra empresa. Tenia razon y habia dos huecos, no uno: el
+# nombre de quien convoca -`inst_name`, que es lo que ve el votante- se
+# tomaba tal cual del formulario al crear Y al editar.
+
+class TestBbis_NadieFirmaEnNombreDeOtro(Base):
+
+    def _empresa_acreditada(self, razon='Constructora Andes SpA'):
+        correo, tok, uid = self.ciudadano()
+        self.client.post('/organizer/register', headers=_ip(), json={
+            'name': 'Persona Prueba', 'email': correo,
+            'password': 'Laboratorio2026!', 'org_type': 'company',
+            'country': 'CL', 'company_name': razon,
+            'company_rut': '76.123.456-K', 'cargo': 'gerente',
+            'is_supervisor': True})
+        r = self.client.post('/admin/accreditation/decide',
+                             headers={**_ip(), 'X-Admin-Secret': ADMIN},
+                             json={'tipo': 'organizador', 'user_id': uid,
+                                   'decision': 'approved', 'motivo': 'ok',
+                                   'decidido_por': 'pruebas',
+                                   'crear_empresa': {'country': 'CL',
+                                                     'tax_id': '76.123.456-K',
+                                                     'name': razon}})
+        self.assertEqual(r.status_code, 200, r.text[:200])
+        return correo, tok, uid
+
+    def test_Bb1_un_ciudadano_no_firma_una_consulta_con_nombre_de_empresa(self):
+        """EL HUECO AL CREAR: una consulta CIUDADANA -que cualquiera puede
+        publicar- salia firmada con el nombre que se escribiera."""
+        _, tok, _ = self.ciudadano()
+        r = self.client.post('/organizers/debates', headers=self.cab(tok),
+                             json=self.consulta(inst_name='Volkswagen Chile'))
+        self.assertEqual(r.status_code, 403, r.text[:300])
+        self.assertEqual(
+            self.db.query(main.Debate).filter(
+                main.Debate.inst_name == 'Volkswagen Chile').count(), 0,
+            'quedo publicada una consulta firmada por una empresa ajena')
+
+    def test_Bb2_firmar_con_el_propio_nombre_si_se_permite(self):
+        _, tok, uid = self.ciudadano()
+        yo = self.db.query(main.User.name).filter(main.User.id == uid).scalar()
+        r = self.client.post('/organizers/debates', headers=self.cab(tok),
+                             json=self.consulta(inst_name=yo))
+        self.assertEqual(r.status_code, 200, r.text[:300])
+
+    def test_Bb3_sin_nombre_se_firma_con_el_de_la_persona(self):
+        _, tok, uid = self.ciudadano()
+        yo = self.db.query(main.User.name).filter(main.User.id == uid).scalar()
+        r = self.client.post('/organizers/debates', headers=self.cab(tok),
+                             json=self.consulta(inst_name=''))
+        self.assertEqual(r.status_code, 200, r.text[:300])
+        self.assertEqual(r.json()['debate']['inst_name'], yo)
+
+    def test_Bb4_EDITAR_no_es_la_puerta_de_atras_de_crear(self):
+        """EL HUECO PEOR: publicar una consulta ciudadana legitima y
+        renombrarla despues. La consulta ya estaba publicada y visible
+        cuando cambiaba de firma."""
+        _, tok, uid = self.ciudadano()
+        yo = self.db.query(main.User.name).filter(main.User.id == uid).scalar()
+        r = self.client.post('/organizers/debates', headers=self.cab(tok),
+                             json=self.consulta(inst_name=yo))
+        did = r.json()['debate']['id']
+
+        r = self.client.put(f'/organizers/debates/{did}', headers=self.cab(tok),
+                            json=self.consulta(inst_name='Volkswagen Chile'))
+        self.assertEqual(r.status_code, 403, r.text[:300])
+        self.db.expire_all()
+        fila = self.db.query(main.Debate).filter(main.Debate.id == did).first()
+        self.assertEqual(fila.inst_name, yo,
+                         'la consulta cambio de firma tras publicarse')
+
+    def test_Bb5_tampoco_cambiando_el_tipo_al_editar(self):
+        _, tok, uid = self.ciudadano()
+        yo = self.db.query(main.User.name).filter(main.User.id == uid).scalar()
+        did = self.client.post('/organizers/debates', headers=self.cab(tok),
+                               json=self.consulta(inst_name=yo)
+                               ).json()['debate']['id']
+        r = self.client.put(f'/organizers/debates/{did}', headers=self.cab(tok),
+                            json=self.consulta(creator_type='organization',
+                                               inst_name='Volkswagen Chile'))
+        self.assertEqual(r.status_code, 403, r.text[:300])
+
+    def test_Bb6_una_empresa_acreditada_firma_con_la_suya(self):
+        _, tok, _ = self._empresa_acreditada('Constructora Andes SpA')
+        r = self.client.post('/organizers/debates', headers=self.cab(tok),
+                             json=self.consulta(creator_type='organization',
+                                                inst_name='Constructora Andes SpA'))
+        self.assertEqual(r.status_code, 200, r.text[:300])
+
+    def test_Bb7_pero_NO_con_la_de_otra_empresa(self):
+        """Acreditada no es un cheque en blanco: lo es para SU empresa."""
+        _, tok, _ = self._empresa_acreditada('Constructora Andes SpA')
+        for ajena in ('Volkswagen Chile', 'Clinica del Valle Ltda', 'Nike'):
+            with self.subTest(empresa=ajena):
+                r = self.client.post('/organizers/debates', headers=self.cab(tok),
+                                     json=self.consulta(creator_type='organization',
+                                                        inst_name=ajena))
+                self.assertEqual(r.status_code, 403, r.text[:200])
+                self.assertIn('acreditada para representar', r.text)
+
+    def test_Bb8_ni_renombrando_despues_una_consulta_suya(self):
+        _, tok, _ = self._empresa_acreditada('Constructora Andes SpA')
+        did = self.client.post(
+            '/organizers/debates', headers=self.cab(tok),
+            json=self.consulta(creator_type='organization',
+                               inst_name='Constructora Andes SpA')
+        ).json()['debate']['id']
+        r = self.client.put(f'/organizers/debates/{did}', headers=self.cab(tok),
+                            json=self.consulta(creator_type='organization',
+                                               inst_name='Volkswagen Chile'))
+        self.assertEqual(r.status_code, 403, r.text[:300])
+        self.db.expire_all()
+        fila = self.db.query(main.Debate).filter(main.Debate.id == did).first()
+        self.assertEqual(fila.inst_name, 'Constructora Andes SpA')
+
+    def test_Bb10_sin_razon_social_registrada_no_se_firma_nada(self):
+        """Una acreditacion que no dice A QUIEN acredita no acredita.
+
+        La primera version dejaba pasar cualquier nombre cuando el perfil
+        no tenia razon social registrada, razonando que a un perfil
+        historico no se le puede contrastar nada. JC lo rechazo: eso
+        convierte «no hay dato» en «vale cualquier dato», que es la peor
+        lectura posible de un hueco en los antecedentes. El arreglo es
+        completar la acreditacion, no firmar a ciegas.
+        """
+        _, tok, uid = self.ciudadano()
+        # Un perfil de organizacion aprobado pero sin razon social ni
+        # empresa vinculada: el caso historico exacto.
+        self.db.add(main.OrganizerProfile(
+            user_id=uid, org_type='company', status='approved',
+            is_supervisor=False, company_name=''))
+        self.db.commit()
+        r = self.client.post('/organizers/debates', headers=self.cab(tok),
+                             json=self.consulta(creator_type='organization',
+                                                inst_name='Lo Que Sea SA'))
+        self.assertEqual(r.status_code, 403, r.text[:300])
+        self.assertIn('incompleta', r.text.lower())
+
+    def test_Bb11_una_empresa_acreditada_no_puede_renombrarse_sola(self):
+        """SI LA RAZON SOCIAL AUTORIZA LA FIRMA, NO PUEDE SER EDITABLE.
+
+        De poco serviria exigir que el nombre case con el acreditado si el
+        propio interesado pudiera reescribirlo. Se intenta por las dos
+        rutas que escriben ese campo.
+        """
+        correo, tok, uid = self._empresa_acreditada('Constructora Andes SpA')
+
+        self.client.post('/organizer/register', headers=_ip(), json={
+            'name': 'Persona Prueba', 'email': correo,
+            'password': 'Laboratorio2026!', 'org_type': 'company',
+            'country': 'CL', 'company_name': 'Volkswagen Chile',
+            'cargo': 'gerente', 'is_supervisor': True})
+        self.client.post('/organizer/empresa-verify', headers=self.cab(tok),
+                         json={'full_name': 'Persona Prueba', 'rut': _rut(),
+                               'company_name': 'Volkswagen Chile',
+                               'boss_email': 'jefe@example.invalid',
+                               'consent': True, 'cargo': 'gerente'})
+
+        self.db.expire_all()
+        p = self.db.query(main.OrganizerProfile).filter(
+            main.OrganizerProfile.user_id == uid).first()
+        self.assertEqual(p.company_name, 'Constructora Andes SpA',
+                         'una empresa acreditada se reescribio la razon social')
+        self.assertEqual(p.status, 'approved',
+                         'y ademas perdio o cambio su estado')
+
+        r = self.client.post('/organizers/debates', headers=self.cab(tok),
+                             json=self.consulta(creator_type='organization',
+                                                inst_name='Volkswagen Chile'))
+        self.assertEqual(r.status_code, 403, r.text[:300])
+
+    def test_Bb12_un_ciudadano_no_puede_renombrarse_a_si_mismo(self):
+        """La otra mitad: un ciudadano firma con SU nombre, asi que ese
+        nombre tampoco puede ser libremente editable. Solo lo cambia
+        /admin/users/fix, que exige el secreto administrativo."""
+        import ast
+        arbol = ast.parse(open('main.py', encoding='utf-8').read())
+        rutas = []
+        for n in ast.walk(arbol):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for d in n.decorator_list:
+                    if (isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute)
+                            and d.args and isinstance(d.args[0], ast.Constant)):
+                        rutas.append((n.lineno, n.end_lineno, str(d.args[0].value)))
+
+        def ruta_de(linea):
+            for a, b, r in rutas:
+                if a <= linea <= b:
+                    return r
+            return '(helper)'
+
+        escritores = set()
+        for n in ast.walk(arbol):
+            if isinstance(n, ast.Assign):
+                for d in n.targets:
+                    if (isinstance(d, ast.Attribute) and d.attr == 'name'
+                            and isinstance(d.value, ast.Name)
+                            and d.value.id in ('user', 'u', 'existing')):
+                        escritores.add(ruta_de(n.lineno))
+        self.assertTrue(
+            escritores <= {'/admin/users/fix'},
+            f'hay rutas que dejan cambiar el nombre del usuario: {escritores}')
+
+    def test_Bb9_la_comparacion_no_se_burla_con_mayusculas_ni_espacios(self):
+        _, tok, _ = self._empresa_acreditada('Constructora Andes SpA')
+        r = self.client.post('/organizers/debates', headers=self.cab(tok),
+                             json=self.consulta(creator_type='organization',
+                                                inst_name='  constructora   ANDES spa '))
+        self.assertEqual(r.status_code, 200, r.text[:300])
+
+
+# ══════════════════════════════════════════════════════════════════════
 # C. LO QUE NO PUEDE ROMPERSE
 # ══════════════════════════════════════════════════════════════════════
 
@@ -394,13 +610,38 @@ class TestC_LoQueNoPuedeRomperse(Base):
         self.assertEqual(ajena.status_code, 404, ajena.text[:200])
 
     def test_C4_el_administrador_sigue_pudiendo_todo(self):
+        """La administracion general publica en nombre de quien sea.
+
+        3 DIC 2026 — esta prueba ponia role='admin' en la fila y daba por
+        hecho que eso bastaba. Ya no: la administracion general es la lista
+        nominal de PREFY_ADMIN_ACCOUNTS y nada mas. Se nombra la cuenta,
+        que es lo que hara produccion.
+        """
+        correo, tok, uid = self.ciudadano()
+        previo = os.environ.get('PREFY_ADMIN_ACCOUNTS')
+        try:
+            os.environ['PREFY_ADMIN_ACCOUNTS'] = f'{uid}:{correo}'
+            r = self.client.post('/organizers/debates', headers=self.cab(tok),
+                                 json=self.consulta(creator_type='organization',
+                                                    inst_name='Cualquiera SA'))
+            self.assertEqual(r.status_code, 200, r.text[:300])
+        finally:
+            if previo is None:
+                os.environ.pop('PREFY_ADMIN_ACCOUNTS', None)
+            else:
+                os.environ['PREFY_ADMIN_ACCOUNTS'] = previo
+
+    def test_C5_el_rol_admin_en_la_fila_ya_no_concede_nada(self):
+        """La otra mitad de C4, y la que de verdad importa: escribir
+        role='admin' en una fila -que es como se colaba la anomalia de
+        noviembre- no permite firmar en nombre de una empresa ajena."""
         _, tok, uid = self.ciudadano()
         self.db.query(main.User).filter(main.User.id == uid).update({'role': 'admin'})
         self.db.commit()
         r = self.client.post('/organizers/debates', headers=self.cab(tok),
                              json=self.consulta(creator_type='organization',
                                                 inst_name='Cualquiera SA'))
-        self.assertEqual(r.status_code, 200, r.text[:300])
+        self.assertEqual(r.status_code, 403, r.text[:300])
 
 
 if __name__ == '__main__':

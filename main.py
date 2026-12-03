@@ -263,29 +263,32 @@ def _hay_lista_administrativa() -> bool:
 def _es_administrador(user, db=None) -> bool:
     """La unica respuesta a "¿esta persona manda en Preferendum?".
 
-    Con lista configurada: el id Y el correo de la cuenta tienen que casar
-    con una entrada. La columna role NO basta —asi, aunque algo volviera a
-    escribir 'admin' en una fila, esa fila no abriria la administracion—.
+    LA LISTA ES LA UNICA FUENTE, Y SI NO HAY LISTA NO HAY NADIE. El id Y el
+    correo de la cuenta tienen que casar con una entrada de
+    PREFY_ADMIN_ACCOUNTS. La columna users.role no concede administracion
+    general: ni sola, ni como respaldo.
 
-    Sin lista configurada: se conserva el comportamiento historico, que es
-    mirar users.role. No se endurece a ciegas un entorno que todavia no ha
-    nombrado a nadie.
+    POR QUE NO HAY VUELTA ATRAS AL ROL. La primera version de esto conservaba
+    el comportamiento historico cuando la variable no estaba configurada, para
+    no endurecer a ciegas un entorno que no habia nombrado a nadie. JC lo
+    rechazo, y tenia razon: un respaldo que se activa justo cuando falta la
+    configuracion es un respaldo que se activa justo cuando algo ha ido mal.
+    Una variable borrada por error, un servicio nuevo sin configurar o una
+    entrada mal escrita devolvian el sistema al criterio que acabamos de
+    retirar —y la columna role, hasta el 3 de diciembre, se escribia sola
+    (ver get_current_user)—.
 
-    `db` es opcional y solo importa en ese segundo caso: con sesion se lee
-    el rol GUARDADO, no el que get_current_user haya puesto en memoria para
-    impersonar. Asi lo que se le dice al navegador en /auth/me coincide con
-    lo que decidira la puerta.
+    Ahora falla CERRADO: ausente, vacia o mal escrita, la administracion
+    general queda inaccesible por sesion. Sigue habiendo una via fuera de
+    banda, la cabecera X-Admin-Secret, que es una credencial distinta y
+    deliberada; no es un salto del rol antiguo.
+
+    `db` se acepta por compatibilidad con las llamadas existentes y ya no
+    cambia la respuesta: no se consulta ninguna columna para decidir esto.
     """
     if user is None:
         return False
-    cuentas = _cuentas_administrativas()
-    if not cuentas:
-        rol = (getattr(user, 'role', '') or '')
-        if db is not None:
-            guardado = db.query(User.role).filter(User.id == user.id).scalar()
-            rol = guardado or ''
-        return rol == 'admin'
-    esperado = cuentas.get(getattr(user, 'id', None))
+    esperado = _cuentas_administrativas().get(getattr(user, 'id', None))
     if not esperado:
         return False
     return (getattr(user, 'email', '') or '').strip().lower() == esperado
@@ -293,8 +296,8 @@ def _es_administrador(user, db=None) -> bool:
 
 if not _hay_lista_administrativa():
     print('[SECURITY] PREFY_ADMIN_ACCOUNTS sin configurar — la administracion '
-          'general sigue dependiendo de users.role. Configurala con pares '
-          'id:correo para limitarla a cuentas nominadas.')
+          'general queda CERRADA por sesion para todo el mundo. Configurala '
+          'con pares id:correo antes de desplegar.')
 else:
     # Cuantas, y sus ids. Los CORREOS no se imprimen: los logs del servicio
     # se consultan desde el panel de Render y no tienen por que llevar
@@ -2809,7 +2812,14 @@ def _may_see_results(user, debate, db) -> bool:
         return True
     if user is None:
         return False
-    if (getattr(user, 'role', '') or '') == 'admin':
+    # EL ROL 'admin' TAMPOCO ABRE AQUI UNA CONSULTA RESTRINGIDA.
+    #
+    # Este predicado dejaba leer a `user.role == 'admin'`, y ese rol llega
+    # del TOKEN (get_current_user). Una consulta restringida es justo la
+    # que tiene lista cerrada o segmentacion: un token emitido con rol
+    # admin las abria todas. Se pregunta a la lista nominal, igual que la
+    # administracion general.
+    if _es_administrador(user, db):
         return True
     return bool(getattr(debate, 'creator_id', 0)) and debate.creator_id == user.id
 
@@ -2844,7 +2854,14 @@ def _may_see_consultation_content(user, debate, db) -> bool:
         return True
     if user is None:
         return False
-    if (getattr(user, 'role', '') or '') == 'admin':
+    # EL ROL 'admin' TAMPOCO ABRE AQUI UNA CONSULTA RESTRINGIDA.
+    #
+    # Este predicado dejaba leer a `user.role == 'admin'`, y ese rol llega
+    # del TOKEN (get_current_user). Una consulta restringida es justo la
+    # que tiene lista cerrada o segmentacion: un token emitido con rol
+    # admin las abria todas. Se pregunta a la lista nominal, igual que la
+    # administracion general.
+    if _es_administrador(user, db):
         return True
     if bool(getattr(debate, 'creator_id', 0)) and debate.creator_id == user.id:
         return True
@@ -3022,6 +3039,60 @@ def _household_income_annual_usd(user):
         source=_socio.DECLARED, note='household',
         fx_rate_to_usd=_fx_rate_to_usd(_hh_currency),
     ).annual_usd
+
+
+# ══════════════════════════════════════════════════════════════
+# EL SECRETO ADMINISTRATIVO, TAMBIEN POR CABECERA
+# ══════════════════════════════════════════════════════════════
+#
+# EL RIESGO. 165 rutas /admin/* reciben ADMIN_SECRET como PARAMETRO DE LA
+# DIRECCION (`?secret=...`), y entre ellas hay 5 DELETE y una treintena de
+# escrituras masivas: borrar usuarios, purgar cuentas, reiniciar
+# organizadores y anunciantes, acreditar, reasignar tiers, abonar saldo.
+# Una direccion no es un sitio donde guardar una credencial: queda en el
+# historial del navegador, en los registros de acceso del proxy y de
+# Render, en la cabecera Referer de cualquier enlace que se pulse despues,
+# en el portapapeles y en cualquier captura de pantalla. Y el secreto es
+# UNO solo para las 165.
+#
+# LA SOLUCION, SIN ROMPER NADA. Este middleware acepta el mismo secreto en
+# la cabecera `X-Admin-Secret` y, cuando viene asi, lo traslada al
+# parametro que las rutas ya leen. Es decir:
+#
+#   · las integraciones que hoy usan `?secret=...` siguen funcionando
+#     exactamente igual: no se toca ni una de las 165 firmas;
+#   · las que se migren a la cabecera dejan de escribir la credencial en
+#     ninguna direccion;
+#   · el traslado ocurre DENTRO del proceso, asi que el valor no aparece
+#     en ningun registro de acceso.
+#
+# ESTE MIDDLEWARE SE DECLARA EL ULTIMO A PROPOSITO. Starlette inserta cada
+# uno en el indice 0, de modo que el ultimo declarado queda el MAS EXTERNO
+# y corre ANTES que el escudo de seguridad. Hace falta que sea asi: el
+# escudo lee `secret` de la direccion para su comprobacion del senuelo
+# (canary), y si el traslado ocurriera despues, un senuelo enviado por
+# cabecera no se detectaria.
+#
+# LO QUE ESTO NO ARREGLA, y conviene decirlo: el secreto sigue siendo uno
+# solo, compartido y sin caducidad. La cabecera quita la parte del riesgo
+# que esta en las direcciones; no convierte a ADMIN_SECRET en un buen
+# mecanismo de autenticacion para 165 rutas destructivas.
+_CABECERA_SECRETO_ADMIN = 'x-admin-secret'
+
+
+@app.middleware('http')
+async def admin_secret_header_middleware(request: Request, call_next):
+    if request.url.path.startswith('/admin'):
+        cabecera = request.headers.get(_CABECERA_SECRETO_ADMIN, '')
+        if cabecera and not request.query_params.get('secret'):
+            # Nunca se pisa un `secret` ya presente: si alguien manda los
+            # dos, manda el de la direccion, que es el comportamiento que
+            # las integraciones actuales ya tienen.
+            from urllib.parse import urlencode
+            pares = [(k, v) for k, v in request.query_params.multi_items()]
+            pares.append(('secret', cabecera))
+            request.scope['query_string'] = urlencode(pares).encode('latin-1')
+    return await call_next(request)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -7073,35 +7144,44 @@ def _aplicar_decision_acreditacion(db: Session, Perfil, p, decision: str,
     else:
         p.status = 'pending'
         p.rejection_reason = motivo or 'Se solicitaron antecedentes adicionales'
-    db.commit()
-    u = db.query(User).filter(User.id == p.user_id).first()
+
     tipo = 'organizador' if Perfil is OrganizerProfile else 'anunciante'
+
+    # LA DECISION Y SU REGISTRO SE GUARDAN JUNTOS O NO SE GUARDA NINGUNO.
+    #
+    # La primera version hacia dos commits: primero el cambio de estado y
+    # despues, en un try/except aparte, la fila del historial. Si lo segundo
+    # fallaba, quedaba una acreditacion concedida de la que no habia
+    # constancia de quien la concedio ni por que —justo el caso en que el
+    # historial hace falta—. Y el except hacia rollback, que ademas podia
+    # deshacer trabajo de la misma sesion.
+    #
+    # Ahora la fila se anade ANTES del unico commit, de modo que la base
+    # garantiza lo que antes se intentaba a mano: o cambian el estado y el
+    # historial a la vez, o no cambia nada. Si el commit falla, la decision
+    # NO se aplica y quien revisa recibe un error, en vez de creer que
+    # decidio algo que no quedo registrado.
+    db.add(AccreditationDecision(
+        perfil_tipo=tipo, user_id=p.user_id, company_id=p.company_id,
+        decision=decision, estado_previo=estado_previo or '',
+        estado_nuevo=p.status or '', motivo=(motivo or '')[:2000],
+        decidido_por=(quien or '')[:200], admin_user_id=admin_user_id))
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(500,
+            'No se pudo registrar la decision. No se ha aplicado ningun '
+            'cambio: vuelve a intentarlo.')
+
+    u = db.query(User).filter(User.id == p.user_id).first()
+    # El aviso va DESPUES de que la decision este firme. Al reves se podria
+    # comunicar una aprobacion que luego no se guardo.
     notificado = _notificar_decision_acreditacion(
         email=(u.email if u else ''), nombre=(u.name if u else ''),
         perfil_tipo=tipo,
         decision=('rejected' if decision == 'suspended' else decision),
         motivo=p.rejection_reason or '')
-    # Queda registrado quien decidio, cuando y el resultado. Sin datos
-    # personales del solicitante: solo su id interno.
-    #
-    # Y AHORA TAMBIEN EN LA BASE. El `print` de abajo se conserva porque es
-    # util en el log en vivo, pero se pierde al reiniciar: no servia para
-    # responder «quien aprobo a esta empresa y por que», que es
-    # exactamente lo que hay que poder responder sobre una decision que
-    # concede permisos. La fila guarda identificadores y motivo; nunca
-    # documentos ni datos personales del solicitante.
-    try:
-        db.add(AccreditationDecision(
-            perfil_tipo=tipo, user_id=p.user_id, company_id=p.company_id,
-            decision=decision, estado_previo=estado_previo or '',
-            estado_nuevo=p.status or '', motivo=(motivo or '')[:2000],
-            decidido_por=(quien or '')[:200], admin_user_id=admin_user_id))
-        db.commit()
-    except Exception as e:
-        # El estado ya quedo guardado y notificado. Que falle el registro
-        # historico no puede deshacer una decision ya comunicada.
-        db.rollback()
-        print(f'[acreditacion] no se pudo guardar el historial ({type(e).__name__})')
     print(f'[acreditacion] decision={decision} tipo={tipo} '
           f'user={p.user_id} company={p.company_id} por={quien} '
           f'en={datetime.utcnow().isoformat()}Z notificado={notificado}')
@@ -10924,9 +11004,24 @@ def organizer_update_debate(debate_id: int, data: DebateCreate, user: User = Dep
     # IMMUTABILITY RULE: once any vote has been cast, nothing can be changed
     if (debate.total_votes or 0) > 0:
         raise HTTPException(403, 'This consultation has votes and cannot be modified. Votes are immutable records anchored on blockchain.')
+
+    # EDITAR NO PUEDE SER LA PUERTA DE ATRAS DE CREAR.
+    #
+    # Esta ruta reescribia `inst_name` sin comprobar nada, de modo que el
+    # camino corto para firmar como una empresa ajena era: publicar una
+    # consulta CIUDADANA legitima —que cualquiera puede publicar— y
+    # renombrarla despues. Peor que hacerlo al crear, porque la consulta ya
+    # estaba publicada y visible cuando cambiaba de firma.
+    #
+    # Se vuelve a pasar por las dos mismas comprobaciones que al crear: si
+    # puede publicar este tipo de consulta, y con que nombre puede firmarla.
+    tipo_efectivo = (data.creator_type or debate.creator_type or 'citizen')
+    perfil_convocante = _autoridad_para_consulta(user, db, tipo_efectivo)
+    debate.inst_name = _nombre_de_quien_convoca(
+        user, perfil_convocante, data.inst_name, db)
+
     debate.title = data.title
     debate.context = data.context or ''
-    debate.inst_name = data.inst_name or user.name
     debate.cover_image_url = data.cover_image_url or ''
     db.commit()
     return {'message': 'Consultation updated', 'debate': format_debate(debate)}
@@ -11264,6 +11359,98 @@ def _autoridad_para_consulta(user: User, db: Session, creator_type: str = 'citiz
     return perfil
 
 
+def _mismo_nombre(a: str, b: str) -> bool:
+    """Compara dos nombres ignorando mayusculas y espacios sobrantes."""
+    return ' '.join((a or '').split()).casefold() == ' '.join((b or '').split()).casefold()
+
+
+def _nombre_de_quien_convoca(user: User, perfil, propuesto: str, db: Session) -> str:
+    """Con que nombre se FIRMA una consulta. Lanza 403 si no le corresponde.
+
+    EL HUECO QUE CIERRA, señalado por JC el 3 de diciembre de 2026: la
+    puerta decidia quien puede PUBLICAR una consulta empresarial, pero el
+    nombre de quien la convoca —`inst_name`, que es lo que el votante ve en
+    la tarjeta— se tomaba tal cual del formulario, sin comprobar nada. Y
+    habia DOS sitios donde eso ocurria:
+
+      · al crear: `inst_name=data.inst_name or user.name`, de modo que una
+        consulta CIUDADANA —que cualquiera puede publicar— podia salir
+        firmada «Volkswagen Chile»;
+      · al editar: organizer_update_debate reescribia `inst_name` sin
+        volver a comprobar nada, asi que bastaba publicar una consulta
+        ciudadana legitima y renombrarla despues.
+
+    La segunda via es peor que la primera: la consulta ya estaba publicada
+    y visible cuando cambiaba de firma.
+
+    LA REGLA:
+      · sin acreditacion de organizacion, una persona firma con SU nombre y
+        con ningun otro;
+      · acreditada, firma con la empresa que Preferendum le acredito, no
+        con otra;
+      · la administracion general puede firmar como quien sea, que es lo
+        que necesita para publicar en nombre de la plataforma.
+    """
+    propuesto = (propuesto or '').strip()
+    if not propuesto:
+        return user.name
+    if _es_administrador(user, db):
+        return propuesto
+
+    acreditada = (perfil is not None and _es_organizacion(perfil.org_type)
+                  and perfil.status == 'approved')
+    if not acreditada:
+        if _mismo_nombre(propuesto, user.name):
+            return propuesto
+        raise HTTPException(403,
+            'No puedes publicar una consulta a nombre de una empresa u '
+            'organismo sin una cuenta empresarial acreditada. Solicítala '
+            'desde CREAR CONSULTA → Empresa.')
+
+    # QUE NOMBRES SON «SU EMPRESA». Dos, y los dos los miro un administrador
+    # al acreditar: el DECLARADO en la solicitud (perfil.company_name, que
+    # suele ser el nombre de fantasia) y el VERIFICADO al aprobar, que es la
+    # razon social de la fila de companies. Al principio compare solo contra
+    # el declarado y rechazaba a una empresa legitimamente acreditada cuyo
+    # revisor habia escrito la razon social exacta —me lo enseño una prueba—.
+    suyos = [(perfil.company_name or '').strip()]
+    if perfil.company_id:
+        emp = db.query(Company).filter(Company.id == perfil.company_id).first()
+        if emp and (emp.name or '').strip():
+            suyos.append(emp.name.strip())
+    suyos = [x for x in suyos if x]
+    if not suyos:
+        # SIN RAZON SOCIAL REGISTRADA NO SE FIRMA NADA.
+        #
+        # La primera version dejaba pasar cualquier nombre en este caso,
+        # razonando que a un perfil historico sin razon social no se le
+        # puede contrastar nada y que bloquearlo seria quitarle algo que ya
+        # tenia. JC lo rechazo, y tenia razon: una acreditacion que no dice
+        # A QUIEN acredita no es una acreditacion, y la excepcion convertia
+        # «no hay dato» en «vale cualquier dato» —justo la peor lectura
+        # posible de un hueco en los antecedentes—.
+        #
+        # El arreglo no es firmar a ciegas: es completar la acreditacion.
+        # Un administrador lo resuelve en /admin/accreditation/decide con
+        # `crear_empresa` o `vincular_company_id`, que es el mecanismo que
+        # ya existe para exactamente esto.
+        #
+        # Alcance real: desde noviembre ninguna organizacion puede
+        # aprobarse sin company_id (_aplicar_decision_acreditacion lanza
+        # 409), asi que esto solo puede afectar a perfiles aprobados antes
+        # de aquella regla.
+        raise HTTPException(403,
+            'Tu acreditación empresarial está incompleta: no consta la '
+            'razón social de la organización que representas. Preferendum '
+            'debe completarla antes de que puedas publicar en su nombre.')
+    if not any(_mismo_nombre(propuesto, x) for x in suyos):
+        raise HTTPException(403,
+            f'Tu cuenta está acreditada para representar a «{suyos[0]}». Para '
+            'publicar en nombre de otra organización necesitas una '
+            'acreditación para ella.')
+    return propuesto
+
+
 def _require_campaign_authority(user: User, db: Session) -> Optional[MarketerProfile]:
     """Identidad + autoridad para operar campanas reales.
 
@@ -11273,7 +11460,19 @@ def _require_campaign_authority(user: User, db: Session) -> Optional[MarketerPro
     """
     if user is None:
         raise HTTPException(401, 'Authentication required')
-    if user.role == 'admin' or _is_full_demo_account(user.email):
+    # EL ROL 'admin' YA NO ES UN SUPERUSUARIO AQUI.
+    #
+    # Estas cinco comprobaciones del subsistema de campanas trataban
+    # `user.role == 'admin'` como un salto por encima de la propiedad, y ese
+    # rol llega de get_current_user, es decir, del TOKEN. Un token emitido
+    # con rol 'admin' abria el presupuesto, el gasto y la audiencia de
+    # CUALQUIER anunciante. Era el mismo agujero que JC pidio cerrar en la
+    # administracion general, en otra parte del programa.
+    #
+    # Ahora se pregunta a _es_administrador, que solo responde que si a una
+    # cuenta de la lista nominal. Ni el token ni la columna role conceden
+    # nada.
+    if _es_administrador(user, db) or _is_full_demo_account(user.email):
         # Full-demo accounts only (Google Play Full Review + JC's live demo
         # account) — same treatment as admin: no MarketerProfile is
         # required, so there's nothing to permanently create/approve just
@@ -11319,7 +11518,19 @@ def _require_campaign_read_access(user: User, campaign: AdCampaign) -> None:
     """
     if user is None:
         raise HTTPException(401, 'Authentication required')
-    if user.role == 'admin':
+    # EL ROL 'admin' YA NO ES UN SUPERUSUARIO AQUI.
+    #
+    # Estas cinco comprobaciones del subsistema de campanas trataban
+    # `user.role == 'admin'` como un salto por encima de la propiedad, y ese
+    # rol llega de get_current_user, es decir, del TOKEN. Un token emitido
+    # con rol 'admin' abria el presupuesto, el gasto y la audiencia de
+    # CUALQUIER anunciante. Era el mismo agujero que JC pidio cerrar en la
+    # administracion general, en otra parte del programa.
+    #
+    # Ahora se pregunta a _es_administrador, que solo responde que si a una
+    # cuenta de la lista nominal. Ni el token ni la columna role conceden
+    # nada.
+    if _es_administrador(user):
         return
     if not _same_email(campaign.advertiser_email, user.email):
         raise HTTPException(403, 'No autorizado sobre esta campaña')
@@ -11333,7 +11544,7 @@ def _require_campaign_owner(user: User, campaign: AdCampaign, db: Session) -> No
     para listar "mis campanas"). No se introduce una nueva.
     """
     _require_campaign_authority(user, db)
-    if user.role == 'admin':
+    if _es_administrador(user, db):
         return
     if not _same_email(campaign.advertiser_email, user.email):
         # No se revela si la campana existe y es de otro: mismo 403 que
@@ -11348,7 +11559,7 @@ def _bind_campaign_to_caller(data: CampaignCreate, user: User) -> None:
     email de otro anunciante y, dado que advertiser_email ES la clave de
     propiedad, apropiarse de la marca ajena o ensuciar su panel.
     """
-    if user.role == 'admin':
+    if _es_administrador(user):
         return
     if not _same_email(data.advertiser_email, user.email):
         raise HTTPException(403, 'La campaña debe crearse con tu propio email')
@@ -11424,7 +11635,7 @@ def list_campaigns(email: str, db: Session = Depends(get_db),
     # El `email` sigue aceptándose para no romper al portal, que ya lo envía,
     # pero ahora solo puede ser el de la propia sesión (o cualquiera, si es
     # admin). Antes, pasar el correo de otro anunciante devolvía sus campañas.
-    if user.role != 'admin' and not _same_email(email, user.email):
+    if not _es_administrador(user, db) and not _same_email(email, user.email):
         raise HTTPException(403, 'No autorizado sobre estas campañas')
     campaigns = db.query(AdCampaign).filter(AdCampaign.advertiser_email == email).order_by(AdCampaign.created_at.desc()).all()
     return {'campaigns': [_format_campaign(c) for c in campaigns], 'total': len(campaigns)}
@@ -12296,7 +12507,11 @@ def create_organizer_consultation(data: DebateCreate, user: User = Depends(get_c
     # exigiendo perfil de organizacion aprobado, igual que la puerta de
     # campañas (_require_campaign_authority). Y esto solo afecta a CREAR:
     # leer, listar y ver resultados de lo ya existente no pasa por aqui.
-    _autoridad_para_consulta(user, db, data.creator_type)
+    perfil_convocante = _autoridad_para_consulta(user, db, data.creator_type)
+    # Y con QUE nombre se firma. La puerta de arriba dice si esta persona
+    # puede publicar este tipo de consulta; esta dice a nombre de quien.
+    nombre_convocante = _nombre_de_quien_convoca(
+        user, perfil_convocante, data.inst_name, db)
 
     if len(data.options) < 2:
         raise HTTPException(400, 'At least 2 options required')
@@ -12317,7 +12532,7 @@ def create_organizer_consultation(data: DebateCreate, user: User = Depends(get_c
         title=data.title, context=data.context,
         options=json.dumps(data.options),
         creator_id=user.id, status=status,
-        creator_type=data.creator_type, inst_name=data.inst_name or user.name,
+        creator_type=data.creator_type, inst_name=nombre_convocante,
         debate_type=data.debate_type, scope=data.scope,
         scope_country=data.scope_country, scope_commune=data.scope_commune,
         target_gender=data.target_gender,

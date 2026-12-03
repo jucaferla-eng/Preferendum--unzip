@@ -2028,35 +2028,58 @@ class TestCampaignReadAuthorization(unittest.TestCase):
     # ── behavioural: run the real extracted helper ──────────────────
 
     def _helper(self):
+        # 3 DIC 2026 — el predicado de administracion deja de ser
+        # `user.role == 'admin'` y pasa a ser la lista nominal. Se inyecta
+        # la funcion REAL de main, no una imitacion: asi esta prueba mide
+        # la regla de verdad y no una copia que podria quedarse atras.
+        import main as _m
         ns = {
             'HTTPException': type('HTTPException', (Exception,),
                                   {'__init__': lambda s, c, d='': (setattr(s, 'code', c),
                                                                    setattr(s, 'detail', d), None)[-1]}),
             '_same_email': lambda a, b: (a or '').strip().lower() == (b or '').strip().lower(),
+            '_es_administrador': _m._es_administrador,
             'User': object, 'AdCampaign': object,
         }
         exec(compile(_src_of(_function('_require_campaign_read_access')), '<main.py>', 'exec'), ns)
         return ns
 
     def test_owner_is_allowed_and_stranger_is_rejected(self):
+        import os
         ns = self._helper()
         fn = ns['_require_campaign_read_access']
 
         class U:
-            def __init__(self, email, role='marketer'):
-                self.email, self.role = email, role
+            def __init__(self, email, role='marketer', uid=1):
+                self.email, self.role, self.id = email, role, uid
 
         class C:
             advertiser_email = 'dueno@empresa.cl'
 
         fn(U('dueno@empresa.cl'), C())            # owner — must not raise
         fn(U('DUENO@Empresa.CL'), C())            # same owner, different case
-        fn(U('cualquiera@otra.cl', 'admin'), C())  # admin — allowed
 
-        with self.assertRaises(ns['HTTPException']):
-            fn(U('intruso@otra.cl'), C())          # different customer
-        with self.assertRaises(ns['HTTPException']):
-            fn(None, C())                          # no session
+        previo = os.environ.pop('PREFY_ADMIN_ACCOUNTS', None)
+        try:
+            # EL ESCAPE POR ROL YA NO EXISTE. Esta linea afirmaba que un
+            # `role='admin'` bastaba para leer la campana de cualquier
+            # cliente —presupuesto, gasto y audiencia—, y ese rol llega del
+            # TOKEN. Ahora se exige estar en la lista nominal.
+            with self.assertRaises(ns['HTTPException']):
+                fn(U('cualquiera@otra.cl', 'admin', 99), C())
+
+            os.environ['PREFY_ADMIN_ACCOUNTS'] = '99:cualquiera@otra.cl'
+            fn(U('cualquiera@otra.cl', 'voter', 99), C())   # nombrada — permitida
+
+            with self.assertRaises(ns['HTTPException']):
+                fn(U('intruso@otra.cl'), C())      # different customer
+            with self.assertRaises(ns['HTTPException']):
+                fn(None, C())                      # no session
+        finally:
+            if previo is None:
+                os.environ.pop('PREFY_ADMIN_ACCOUNTS', None)
+            else:
+                os.environ['PREFY_ADMIN_ACCOUNTS'] = previo
 
     def test_marketer_portal_sends_the_token_on_every_campaign_call(self):
         """Server-side gating without updating the portal would break the

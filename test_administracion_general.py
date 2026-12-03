@@ -18,11 +18,19 @@ inutil revocar: el rol volvia solo.
 SEGUNDO — NO HABIA FORMA DE DECIR «SOLO ESTAS PERSONAS». Cualquier fila
 con role='admin' mandaba, viniera de donde viniera.
 
-LA REGLA AHORA: con PREFY_ADMIN_ACCOUNTS configurada, la administracion es
-exactamente esa lista, y cada entrada exige que casen el id Y el correo
-contra la MISMA fila. Sin la variable se conserva el comportamiento
-historico (manda users.role), porque hay entornos que no han nombrado a
-nadie.
+LA REGLA AHORA: la administracion general es EXACTAMENTE la lista de
+PREFY_ADMIN_ACCOUNTS, y cada entrada exige que casen el id Y el correo
+contra la MISMA fila. users.role no concede administracion: ni solo, ni
+como respaldo.
+
+Y FALLA CERRADO. La primera version conservaba el comportamiento historico
+cuando la variable no estaba configurada, para no endurecer a ciegas un
+entorno que no habia nombrado a nadie. JC lo rechazo el 3 de diciembre, y
+tenia razon: un respaldo que se activa cuando falta la configuracion se
+activa justo cuando algo ha ido mal —una variable borrada, un servicio
+nuevo sin configurar, una entrada mal escrita—. Ausente, vacia o mal
+escrita, la administracion queda cerrada por sesion. Queda la cabecera
+X-Admin-Secret, que es una credencial distinta y fuera de banda.
 
 Esta suite tambien recorre el panel: pendientes/aprobadas/rechazadas,
 contadores, historial de decisiones y retirada de un permiso concedido.
@@ -326,15 +334,41 @@ class TestC_LaListaNominal(Base):
             self.assertEqual(r.status_code, 200, r.text[:200])
         self.assertEqual(r.json()['cuentas_autorizadas'], 2)
 
-    def test_C7_sin_lista_se_conserva_el_comportamiento_historico(self):
-        """No se endurece a ciegas un entorno que no ha nombrado a nadie:
-        las pruebas y el laboratorio siguen funcionando igual."""
-        os.environ.pop('PREFY_ADMIN_ACCOUNTS', None)
+    def test_C7_sin_lista_no_entra_NADIE_por_sesion(self):
+        """FALLA CERRADO, por decision expresa de JC el 3 de diciembre.
+
+        La primera version de esto conservaba el comportamiento historico
+        -mandaba users.role- cuando la variable no estaba configurada, para
+        no endurecer a ciegas un entorno que no habia nombrado a nadie. Es
+        justo al reves: un respaldo que se activa cuando falta la
+        configuracion se activa cuando algo ha ido mal. Una variable
+        borrada por error, un servicio nuevo sin configurar o una entrada
+        mal escrita devolvian el sistema al criterio que se acababa de
+        retirar.
+        """
         _, tok, uid = self.ciudadano()
-        self.assertEqual(self.rutas_que_abren(tok), [])
         self._hacer_admin_en_la_base(uid)
-        r = self.client.get('/admin/accreditation/quien-soy', headers=self.cab(tok))
+        for valor in (None, '', '   ', 'basura-sin-formato', f'{uid}', ':'):
+            with self.subTest(variable=valor):
+                if valor is None:
+                    os.environ.pop('PREFY_ADMIN_ACCOUNTS', None)
+                else:
+                    os.environ['PREFY_ADMIN_ACCOUNTS'] = valor
+                self.assertEqual(
+                    self.rutas_que_abren(tok), [],
+                    f"con PREFY_ADMIN_ACCOUNTS={valor!r} y role='admin' en la "
+                    f'fila, la sesion abrio la administracion')
+
+    def test_C7b_sin_lista_la_cabecera_sigue_siendo_una_via(self):
+        """Lo que NO puede pasar es quedarse sin ninguna entrada: la
+        cabecera administrativa es una credencial distinta y fuera de
+        banda, no un salto del rol antiguo."""
+        os.environ.pop('PREFY_ADMIN_ACCOUNTS', None)
+        r = self.client.get('/admin/accreditation/quien-soy',
+                            headers=self.cab(None, {'X-Admin-Secret': ADMIN}))
         self.assertEqual(r.status_code, 200, r.text[:200])
+        self.assertEqual(r.json()['via'], 'cabecera')
+        self.assertFalse(r.json()['lista_nominal_configurada'])
 
     def test_C8_el_correo_no_distingue_mayusculas_ni_espacios(self):
         correo, tok, uid = self.ciudadano()
@@ -350,6 +384,177 @@ class TestC_LaListaNominal(Base):
                             headers=self.cab(None, {'X-Admin-Secret': ADMIN}))
         self.assertEqual(r.status_code, 200, r.text[:200])
         self.assertEqual(r.json()['via'], 'cabecera')
+
+
+# ══════════════════════════════════════════════════════════════════════
+# C bis. NINGUNA RUTA SE SALTA LA RESTRICCION
+# ══════════════════════════════════════════════════════════════════════
+#
+# JC pidio revisar TODAS las rutas administrativas, no solo las del panel.
+# Esto lo comprueba sobre el fuente, de modo que una ruta nueva que se
+# apoye en el rol antiguo no pueda entrar sin que esto se ponga rojo.
+
+class TestCbis_NingunaRutaSeSalta(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        import ast
+        cls.ast = ast
+        cls.arbol = ast.parse(open('main.py', encoding='utf-8').read())
+        cls.rutas = []
+        for nodo in ast.walk(cls.arbol):
+            if not isinstance(nodo, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for d in nodo.decorator_list:
+                if (isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute)
+                        and d.args and isinstance(d.args[0], ast.Constant)):
+                    cls.rutas.append((d.func.attr.upper(), str(d.args[0].value),
+                                      nodo.name, ast.unparse(nodo)))
+
+    def test_Cb1_ninguna_ruta_admin_se_autoriza_con_el_rol_de_sesion(self):
+        """La pregunta exacta de JC: ¿queda alguna via por la que un rol
+        antiguo abra administracion? Sobre 175 rutas /admin/*, ninguna."""
+        culpables = []
+        for metodo, ruta, nombre, src in self.rutas:
+            if not ruta.startswith('/admin'):
+                continue
+            if "user.role == 'admin'" in src or "user.role != 'admin'" in src:
+                culpables.append(f'{metodo} {ruta} ({nombre})')
+        self.assertEqual(culpables, [],
+                         'rutas administrativas que deciden por el rol de '
+                         f'la sesion: {culpables}')
+
+    def test_Cb2_toda_ruta_admin_comprueba_algo(self):
+        """Ninguna ruta /admin/* puede quedarse sin credencial.
+
+        Se exceptuan dos a proposito: /admin/ping, que solo devuelve
+        {'pong': True}, y /admin/approve, que sirve el ARMAZON HTML del
+        panel —sin datos: lo que se vea dentro lo decide el servidor en
+        cada peticion, y a quien no esta autorizado le dice que no lo
+        esta—.
+        """
+        SIN_DATOS = {'/admin/ping', '/admin/approve'}
+        desprotegidas = []
+        for metodo, ruta, nombre, src in self.rutas:
+            if not ruta.startswith('/admin') or ruta in SIN_DATOS:
+                continue
+            tiene = ('_require_admin_access' in src or '_require_admin_header' in src
+                     or '_check_admin(' in src or "os.getenv('ADMIN_SECRET')" in src
+                     or 'x_agent_secret' in src)
+            if not tiene:
+                desprotegidas.append(f'{metodo} {ruta} ({nombre})')
+        self.assertEqual(desprotegidas, [],
+                         f'rutas /admin/* sin credencial: {desprotegidas}')
+
+    def test_Cb3_fuera_de_admin_tampoco_queda_un_superusuario_por_rol(self):
+        """El subsistema de campanas trataba `user.role == 'admin'` como un
+        salto por encima de la propiedad —y ese rol llega del TOKEN—, de
+        modo que un token con rol admin abria el presupuesto y la audiencia
+        de cualquier anunciante. Mismo agujero, otra parte del programa."""
+        fuente = open('main.py', encoding='utf-8').read()
+        import re
+        vivos = []
+        for linea in fuente.split('\n'):
+            limpia = linea.strip()
+            if limpia.startswith('#'):
+                continue
+            if re.search(r"user\.role\s*[=!]=\s*'admin'", limpia):
+                vivos.append(limpia)
+        self.assertEqual(vivos, [],
+                         f'queda codigo vivo que decide por el rol: {vivos}')
+
+    def test_Cb3b_una_consulta_restringida_no_se_abre_con_el_rol(self):
+        """La visibilidad de una consulta RESTRINGIDA —lista cerrada o
+        segmentada— tambien escapaba por `user.role == 'admin'`, y ese rol
+        llega del token. Los dos predicados que la deciden son
+        _may_see_results y _may_see_consultation_content."""
+        for nombre in ('_may_see_results', '_may_see_consultation_content'):
+            with self.subTest(funcion=nombre):
+                src = self.ast.unparse(
+                    next(n for n in self.ast.walk(self.arbol)
+                         if isinstance(n, self.ast.FunctionDef) and n.name == nombre))
+                self.assertNotIn("== 'admin'", src,
+                                 f'{nombre} vuelve a decidir por el rol')
+                self.assertIn('_es_administrador(', src,
+                              f'{nombre} ya no consulta la lista nominal')
+
+    def test_Cb4_la_puerta_del_panel_no_consulta_ninguna_columna_de_rol(self):
+        src = self.ast.unparse(
+            next(n for n in self.ast.walk(self.arbol)
+                 if isinstance(n, self.ast.FunctionDef)
+                 and n.name == '_es_administrador'))
+        self.assertNotIn("'admin'", src,
+                         '_es_administrador vuelve a mirar el rol')
+        self.assertIn('_cuentas_administrativas()', src)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# C ter. EL SECRETO, FUERA DE LA DIRECCION
+# ══════════════════════════════════════════════════════════════════════
+#
+# 165 rutas /admin/* reciben ADMIN_SECRET como parametro de la direccion,
+# y entre ellas hay 5 DELETE y una treintena de escrituras masivas. Una
+# direccion queda en el historial del navegador, en los registros del
+# proxy y de Render, en la cabecera Referer y en cualquier captura. Se
+# acepta el mismo secreto por cabecera SIN tocar ninguna de las 165
+# firmas, de modo que las integraciones actuales siguen funcionando.
+
+class TestCter_ElSecretoFueraDeLaDireccion(Base):
+
+    RUTA = '/admin/tier-summary'   # ruta de solo lectura, representativa
+
+    def test_Ct1_la_direccion_con_secreto_sigue_funcionando(self):
+        """Lo primero que no puede romperse: las integraciones de hoy."""
+        r = self.client.get(f'{self.RUTA}?secret={ADMIN}', headers=self.cab())
+        self.assertEqual(r.status_code, 200, r.text[:200])
+
+    def test_Ct2_la_cabecera_tambien_vale(self):
+        r = self.client.get(self.RUTA,
+                            headers=self.cab(None, {'X-Admin-Secret': ADMIN}))
+        self.assertEqual(r.status_code, 200, r.text[:200])
+
+    def test_Ct3_una_cabecera_equivocada_no_abre(self):
+        r = self.client.get(self.RUTA,
+                            headers=self.cab(None, {'X-Admin-Secret': 'no-es'}))
+        self.assertEqual(r.status_code, 403)
+
+    def test_Ct4_sin_credencial_no_abre(self):
+        r = self.client.get(self.RUTA, headers=self.cab())
+        self.assertNotEqual(r.status_code, 200)
+
+    def test_Ct5_la_cabecera_NO_pisa_un_secreto_de_la_direccion(self):
+        """Si vienen los dos manda el de la direccion, que es el
+        comportamiento que las integraciones ya tienen. Al reves, una
+        cabecera podria rescatar en silencio una llamada mal formada."""
+        r = self.client.get(f'{self.RUTA}?secret=equivocado',
+                            headers=self.cab(None, {'X-Admin-Secret': ADMIN}))
+        self.assertEqual(r.status_code, 403)
+
+    def test_Ct6_los_demas_parametros_se_conservan(self):
+        r = self.client.get('/admin/users/search?q=%40example.invalid',
+                            headers=self.cab(None, {'X-Admin-Secret': ADMIN}))
+        self.assertEqual(r.status_code, 200, r.text[:200])
+        self.assertIn('users', r.json())
+
+    def test_Ct7_fuera_de_admin_la_cabecera_no_hace_nada(self):
+        """El traslado se limita a /admin/*: no puede inyectar un `secret`
+        en ninguna otra ruta."""
+        r = self.client.get('/health',
+                            headers=self.cab(None, {'X-Admin-Secret': ADMIN}))
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn('secret', r.text)
+
+    def test_Ct8_el_traslado_corre_ANTES_del_escudo(self):
+        """El escudo lee `secret` de la direccion para detectar el senuelo
+        (canary). Si el traslado ocurriera despues, un senuelo enviado por
+        cabecera no se detectaria. Se comprueba el ORDEN declarado."""
+        fuente = open('main.py', encoding='utf-8').read()
+        pos_traslado = fuente.index('async def admin_secret_header_middleware')
+        pos_escudo = fuente.index('async def security_shield_middleware')
+        self.assertGreater(
+            pos_traslado, pos_escudo,
+            'Starlette hace mas EXTERNO al ultimo declarado: el traslado '
+            'tiene que declararse despues del escudo para correr antes')
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -385,6 +590,17 @@ class TestD_ElPanel(Base):
                   'decidido_por': 'pruebas',
                   'crear_empresa': {'country': 'CL', 'tax_id': '76.123.456-K',
                                     'name': 'Empresa Prueba'}})
+
+    def _razon_social(self, uid):
+        """Con que nombre puede firmar esa cuenta, segun el servidor.
+
+        Importa porque la acreditacion registra DOS nombres -el declarado
+        en la solicitud y el verificado al aprobar- y una consulta
+        empresarial solo puede firmarse con los suyos."""
+        self.db.expire_all()
+        p = self.db.query(main.OrganizerProfile).filter(
+            main.OrganizerProfile.user_id == uid).first()
+        return (p.company_name or '').strip()
 
     def test_D1_lista_por_estado_y_cuenta_cuanto_hay(self):
         _, _, uid = self._empresa_pendiente()
@@ -443,6 +659,70 @@ class TestD_ElPanel(Base):
         self.assertTrue(ds[0]['decidido_por'])
         self.assertTrue(ds[0]['fecha'])
 
+    def test_D5b_cada_decision_deja_su_fila_sin_excepcion(self):
+        """Toda decision, del tipo que sea, queda registrada."""
+        for decision, esperado in (('rejected', 'rejected'),
+                                   ('more_info', 'pending')):
+            with self.subTest(decision=decision):
+                _, _, uid = self._empresa_pendiente()
+                r = self.client.post(
+                    '/admin/accreditation/decide',
+                    headers=self.cab(None, {'X-Admin-Secret': ADMIN}),
+                    json={'tipo': 'organizador', 'user_id': uid,
+                          'decision': decision, 'motivo': 'motivo de prueba',
+                          'decidido_por': 'pruebas'})
+                self.assertEqual(r.status_code, 200, r.text[:200])
+                self.db.expire_all()
+                filas = self.db.query(main.AccreditationDecision).filter(
+                    main.AccreditationDecision.user_id == uid).all()
+                self.assertEqual(len(filas), 1, f'{decision} no dejo historial')
+                self.assertEqual(filas[0].estado_nuevo, esperado)
+                self.assertEqual(filas[0].motivo, 'motivo de prueba')
+
+    def test_D5c_si_el_historial_no_se_puede_guardar_la_decision_NO_se_aplica(self):
+        """ATOMICIDAD. La primera version hacia dos commits: primero el
+        cambio de estado y despues, en un try/except aparte, la fila del
+        historial. Si lo segundo fallaba quedaba una acreditacion concedida
+        de la que no habia constancia de quien la concedio ni por que —el
+        caso exacto en que el historial hace falta—.
+
+        Se simula el fallo haciendo imposible escribir la fila.
+        """
+        _, _, uid = self._empresa_pendiente()
+        original = main.AccreditationDecision
+
+        class Rota:
+            def __init__(self, **kw):
+                raise RuntimeError('no se puede escribir el historial')
+
+        main.AccreditationDecision = Rota
+        try:
+            r = self.client.post(
+                '/admin/accreditation/decide',
+                headers=self.cab(None, {'X-Admin-Secret': ADMIN}),
+                json={'tipo': 'organizador', 'user_id': uid,
+                      'decision': 'approved', 'motivo': 'x',
+                      'decidido_por': 'pruebas',
+                      'crear_empresa': {'country': 'CL',
+                                        'tax_id': '76.123.456-K',
+                                        'name': 'Empresa Prueba'}})
+        except BaseException:
+            # El fallo sale a la superficie —TestClient lo reenvuelve— en
+            # vez de tragarse. Lo que importa es lo que quedo en la base.
+            r = None
+        finally:
+            main.AccreditationDecision = original
+
+        self.db.expire_all()
+        p = self.db.query(main.OrganizerProfile).filter(
+            main.OrganizerProfile.user_id == uid).first()
+        self.assertEqual(
+            p.status, 'pending',
+            'la acreditacion se concedio sin que quedara constancia de ella')
+        if r is not None:
+            self.assertNotEqual(r.status_code, 200,
+                                'se respondio exito sin guardar el historial')
+
     def test_D6_un_permiso_concedido_se_puede_retirar_y_reponer(self):
         """La otra mitad de aprobar. Sin esto, una acreditacion concedida
         solo se podia deshacer tocando la base a mano."""
@@ -451,7 +731,8 @@ class TestD_ElPanel(Base):
         cab = self.cab(None, {'X-Admin-Secret': ADMIN})
         consulta = {'title': _uniq('C '), 'context': 'x',
                     'options': ['A', 'B'], 'closes_at': '2027-06-30T23:59:59',
-                    'creator_type': 'organization', 'inst_name': 'Empresa Prueba'}
+                    'creator_type': 'organization',
+                    'inst_name': self._razon_social(uid)}
 
         r = self.client.post('/organizers/debates', headers=self.cab(tok), json=consulta)
         self.assertEqual(r.status_code, 200, 'no publicaba estando aprobada')

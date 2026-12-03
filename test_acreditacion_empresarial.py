@@ -1073,11 +1073,34 @@ class TestSoloAdministradores(Base):
             return self.client.get(ruta, headers=cab)
         return self.client.post(ruta, json=(cuerpo or {}), headers=cab)
 
+    def setUp(self):
+        super().setUp() if hasattr(super(), 'setUp') else None
+        self._lista_previa = os.environ.get('PREFY_ADMIN_ACCOUNTS')
+
+    def tearDown(self):
+        if self._lista_previa is None:
+            os.environ.pop('PREFY_ADMIN_ACCOUNTS', None)
+        else:
+            os.environ['PREFY_ADMIN_ACCOUNTS'] = self._lista_previa
+        if hasattr(super(), 'tearDown'):
+            super().tearDown()
+
     def _sesion(self, rol, rol_en_base=None):
-        """Una sesion real de la plataforma, con el rol indicado."""
+        """Una sesion real de la plataforma, con el rol indicado.
+
+        3 DIC 2026 — pedir rol 'admin' aqui ya no basta para la
+        administracion general: desde que JC pidio que fallara cerrado, la
+        unica fuente es la lista nominal PREFY_ADMIN_ACCOUNTS. Asi que una
+        sesion administrativa se construye NOMBRANDO la cuenta, que es
+        exactamente lo que hara produccion. La columna role sigue puesta
+        para que el resto de la suite -que la usa para otras cosas- no
+        cambie.
+        """
         u = self._usuario(rol_en_base or rol)
         h = _ip()
         h['Authorization'] = 'Bearer ' + main.make_token(u.id, rol)
+        if rol == 'admin':
+            os.environ['PREFY_ADMIN_ACCOUNTS'] = f'{u.id}:{u.email}'
         return u, h
 
     def test_un_ciudadano_con_sesion_valida_no_entra(self):
