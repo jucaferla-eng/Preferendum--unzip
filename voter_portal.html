@@ -3152,7 +3152,25 @@ function renderDonut(opts, counts, total, colors) {
     const pct = cnt / total;
     const pctInt = Math.round(pct * 100);
     const dash = pct * circ, gap = circ - dash;
-    const dashOff = -(offset * circ - circ * 0.25);
+    // EL ARCO Y SU ETIQUETA TIENEN QUE EMPEZAR A CONTAR EN EL MISMO SITIO.
+    //
+    // EL DEFECTO, MEDIDO sobre la consulta de laboratorio con 26 votos
+    // (12 / 7 / 5 / 2). El `transform="rotate(-90)"` de abajo ya lleva el
+    // inicio del trazo de las 3 a las 12. El `+ circ * 0.25` que habia aqui
+    // lo llevaba OTRO cuarto de vuelta, de modo que los arcos arrancaban a
+    // las 9 mientras las etiquetas -que usan `(offset + pct/2) * 2PI - PI/2`,
+    // es decir, origen a las 12- seguian colocandose a partir de las 12.
+    // Resultado en pantalla: cada porcentaje caia sobre el sector de OTRA
+    // alternativa. Con esos 26 votos se veia «46 %» escrito sobre el sector
+    // azul marino, que es el 27 %; «27 %» sobre el naranja, que es el 19 %;
+    // y «19 %» y «8 %» sobre el azul claro, que es el 46 %. La leyenda, que
+    // no depende del angulo, si decia la verdad: dos lecturas distintas de
+    // la misma votacion en la misma tarjeta.
+    //
+    // Quitado el cuarto de vuelta sobrante, el sector i empieza en
+    // offset*360 grados contados desde las 12, que es exactamente donde su
+    // etiqueta espera encontrarlo.
+    const dashOff = -(offset * circ);
     const color = colors[i % colors.length];
 
     slices.push(`<circle cx="${cx}" cy="${cy}" r="${r}" fill="transparent"
