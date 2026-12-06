@@ -29,6 +29,13 @@ import json
 import os
 import re
 import tempfile
+from datetime import datetime as _dt, timedelta as _td
+
+# Fechas relativas: un fixture con fechas fijas caduca y pone la suite
+# en rojo sin que nada se haya roto. Paso el 6 de diciembre de 2026 con
+# test_campanas_portal.
+_AYER      = (_dt.utcnow() - _td(days=1)).strftime('%Y-%m-%dT00:00:00')
+_EN_UN_MES = (_dt.utcnow() + _td(days=30)).strftime('%Y-%m-%dT23:59:59')
 import unittest
 import uuid
 
@@ -992,7 +999,7 @@ class TestCicloCompleto(Base):
             'advertiser_email': correo, 'advertiser_name': 'Empresa Ficticia',
             'campaign_title': _uniq('Campana'), 'budget_clp': 95000,
             'value_class': 'DEMO', 'target_country': 'CL',
-            'start_date': '2026-12-01T00:00:00', 'end_date': '2026-12-31T00:00:00',
+            'start_date': _AYER, 'end_date': _EN_UN_MES,
             'ad_type': 'banner'}, headers=cab)
         self.assertEqual(camp.status_code, 200, camp.text[:200])
         c = self.db.query(main.AdCampaign).filter(

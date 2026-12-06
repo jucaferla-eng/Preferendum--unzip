@@ -3080,19 +3080,78 @@ def _household_income_annual_usd(user):
 _CABECERA_SECRETO_ADMIN = 'x-admin-secret'
 
 
-@app.middleware('http')
-async def admin_secret_header_middleware(request: Request, call_next):
-    if request.url.path.startswith('/admin'):
-        cabecera = request.headers.get(_CABECERA_SECRETO_ADMIN, '')
-        if cabecera and not request.query_params.get('secret'):
-            # Nunca se pisa un `secret` ya presente: si alguien manda los
-            # dos, manda el de la direccion, que es el comportamiento que
-            # las integraciones actuales ya tienen.
-            from urllib.parse import urlencode
-            pares = [(k, v) for k, v in request.query_params.multi_items()]
-            pares.append(('secret', cabecera))
-            request.scope['query_string'] = urlencode(pares).encode('latin-1')
-    return await call_next(request)
+class TrasladoDelSecretoAdministrativo:
+    """Traslada X-Admin-Secret al parametro que las rutas ya leen.
+
+    SOBRE UN SCOPE COPIADO, Y ESTE DETALLE ES TODO EL ASUNTO.
+
+    LA PRIMERA VERSION ESCRIBIA EL SECRETO EN LOS REGISTROS. Era un
+    middleware `@app.middleware('http')` que hacia
+    `request.scope['query_string'] = ...`, es decir, mutaba EL MISMO
+    diccionario que uvicorn creo para la peticion. Y uvicorn compone su
+    linea de acceso leyendo `scope['query_string']` DESPUES de que la
+    aplicacion responda. Resultado, medido con un uvicorn real:
+
+        INFO: 127.0.0.1 - "GET /admin/tier-summary?secret=<EL SECRETO>
+              HTTP/1.1" 200 OK
+
+    ...para una llamada que NO llevaba el secreto en la direccion. Es
+    decir, la correccion sacaba la credencial de la URL del cliente y la
+    metia en los registros de acceso del servidor —en Render, consultables
+    desde el panel y conservados—. Habria sido cambiar un sitio malo por
+    otro peor, porque el cliente al menos controla su historial.
+
+    Lo encontro la pregunta de JC: «comprueba que el uso de la cabecera no
+    exponga el secreto en los registros internos».
+
+    LA CORRECCION. Este es un middleware ASGI puro que NO toca el scope de
+    uvicorn: construye una copia superficial con el `query_string`
+    modificado y se la pasa a la aplicacion. Las rutas ven el parametro;
+    uvicorn conserva su diccionario intacto y registra la direccion
+    original, sin credencial. Comprobado contra un uvicorn de verdad, no
+    supuesto.
+
+    La copia es superficial a proposito: `state`, `app` y los demas
+    objetos se comparten por referencia, asi que nada de lo que escriba la
+    aplicacion mas abajo se pierde.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get('type') != 'http' or not scope.get('path', '').startswith('/admin'):
+            return await self.app(scope, receive, send)
+
+        cabecera = ''
+        for nombre, valor in scope.get('headers', []):
+            if nombre.decode('latin-1').lower() == _CABECERA_SECRETO_ADMIN:
+                cabecera = valor.decode('latin-1')
+                break
+        if not cabecera:
+            return await self.app(scope, receive, send)
+
+        from urllib.parse import parse_qsl, urlencode
+        pares = parse_qsl(scope.get('query_string', b'').decode('latin-1'),
+                          keep_blank_values=True)
+        # Nunca se pisa un `secret` ya presente: si alguien manda los dos,
+        # manda el de la direccion, que es el comportamiento que las
+        # integraciones actuales ya tienen.
+        if any(k == 'secret' and v for k, v in pares):
+            return await self.app(scope, receive, send)
+
+        pares.append(('secret', cabecera))
+        copia = dict(scope)
+        copia['query_string'] = urlencode(pares).encode('latin-1')
+        return await self.app(copia, receive, send)
+
+
+# Se anade DESPUES del escudo a proposito: Starlette inserta cada
+# middleware en el indice 0, de modo que el ultimo queda el mas EXTERNO y
+# corre ANTES. Hace falta que sea asi, porque el escudo lee `secret` de la
+# direccion para detectar el senuelo (canary): si el traslado ocurriera
+# despues, un senuelo enviado por cabecera no se detectaria.
+app.add_middleware(TrasladoDelSecretoAdministrativo)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -11317,7 +11376,21 @@ def _autoridad_para_consulta(user: User, db: Session, creator_type: str = 'citiz
     """
     if user is None:
         raise HTTPException(401, 'Authentication required')
-    if _es_administrador(user, db):
+    # LAS DOS CUENTAS DESIGNADAS CONSERVAN SU AUTORIDAD DE CREACION.
+    #
+    # _is_full_demo_account son el revisor de Google Play y la cuenta de
+    # demostracion en vivo (PREFY_DEMO_ACCOUNT), las dos nombradas por
+    # variable de entorno. Ya tenian autoridad elevada de creacion desde
+    # antes: /organizer/login les devuelve effective_role='organizer' y la
+    # puerta antigua miraba justo ese rol.
+    #
+    # Al pasar la puerta a mirar la ACREDITACION en vez de la etiqueta,
+    # esa via se cerro sin querer: medido en laboratorio, la cuenta de
+    # demostracion creaba consultas ciudadanas pero recibia 403 en las
+    # empresariales. Habria aparecido en mitad de una demostracion en
+    # vivo. _require_campaign_authority ya conservaba estas cuentas; aqui
+    # faltaba la misma linea.
+    if _es_administrador(user, db) or _is_full_demo_account(user.email):
         return None
     es_de_organizacion = ((creator_type or 'citizen').strip().lower()
                           not in _CONSULTAS_DE_PERSONA)
@@ -11394,7 +11467,11 @@ def _nombre_de_quien_convoca(user: User, perfil, propuesto: str, db: Session) ->
     propuesto = (propuesto or '').strip()
     if not propuesto:
         return user.name
-    if _es_administrador(user, db):
+    # Misma razon que en _autoridad_para_consulta: las dos cuentas
+    # designadas por variable de entorno conservan lo que ya podian hacer.
+    # Sin esto, la cuenta de demostracion pasaria la puerta y se quedaria
+    # atascada aqui al firmar la consulta con el nombre de la institucion.
+    if _es_administrador(user, db) or _is_full_demo_account(user.email):
         return propuesto
 
     acreditada = (perfil is not None and _es_organizacion(perfil.org_type)

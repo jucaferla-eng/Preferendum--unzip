@@ -17,6 +17,13 @@ Recorridos cubiertos, incluidos los intentos de suplantación:
 import json
 import os
 import tempfile
+from datetime import datetime as _dt, timedelta as _td
+
+# Fechas relativas: un fixture con fechas fijas caduca y pone la suite
+# en rojo sin que nada se haya roto. Paso el 6 de diciembre de 2026 con
+# test_campanas_portal.
+_AYER      = (_dt.utcnow() - _td(days=1)).strftime('%Y-%m-%dT00:00:00')
+_EN_UN_MES = (_dt.utcnow() + _td(days=30)).strftime('%Y-%m-%dT23:59:59')
 import unittest
 import uuid
 
@@ -101,8 +108,8 @@ class Base(unittest.TestCase):
         return {
             'advertiser_email': email, 'advertiser_name': 'Empresa Ficticia',
             'campaign_title': _uniq('Campana'), 'budget_clp': 95000,
-            'target_country': 'CL', 'start_date': '2026-11-10T00:00:00',
-            'end_date': '2026-12-10T23:59:59',
+            'target_country': 'CL', 'start_date': _AYER,
+            'end_date': _EN_UN_MES,
             'ad_copy': 'Anuncio', 'link_url': 'https://example.invalid',
         }
 
@@ -697,8 +704,8 @@ class TestW_RecorridoRealDelPortal(Base):
         campana = {
             'advertiser_email': em, 'advertiser_name': 'Marca Ficticia',
             'campaign_title': _uniq('C'), 'budget_clp': 95000,
-            'target_country': 'CL', 'start_date': '2026-11-20T00:00:00',
-            'end_date': '2026-12-20T23:59:59', 'ad_copy': 'x',
+            'target_country': 'CL', 'start_date': _AYER,
+            'end_date': _EN_UN_MES, 'ad_copy': 'x',
             'link_url': 'https://e.invalid'}
         bloqueadas = [
             ('POST', '/marketer/campaigns', campana),
@@ -771,8 +778,8 @@ class TestW_RecorridoRealDelPortal(Base):
         campana = {
             'advertiser_email': em, 'advertiser_name': 'Marca Ficticia',
             'campaign_title': _uniq('C'), 'budget_clp': 95000,
-            'target_country': 'CL', 'start_date': '2026-11-20T00:00:00',
-            'end_date': '2026-12-20T23:59:59', 'ad_copy': 'x',
+            'target_country': 'CL', 'start_date': _AYER,
+            'end_date': _EN_UN_MES, 'ad_copy': 'x',
             'link_url': 'https://e.invalid'}
         rcam = self.client.post('/marketer/campaigns', json=campana, headers=h())
         self.assertEqual(rcam.status_code, 200, rcam.text[:400])
@@ -978,8 +985,8 @@ class TestV_ClaridadDelPortal(Base):
                     'advertiser_email': em, 'advertiser_name': 'M',
                     'campaign_title': 'C', 'budget_clp': 95000,
                     'target_country': 'CL',
-                    'start_date': '2026-11-20T00:00:00',
-                    'end_date': '2026-12-20T23:59:59',
+                    'start_date': _AYER,
+                    'end_date': _EN_UN_MES,
                     'ad_copy': 'x', 'link_url': 'https://e.invalid'})):
             rr = self.client.request(met, ruta, json=cuerpo, headers=h)
             self.assertEqual(rr.status_code, 403,

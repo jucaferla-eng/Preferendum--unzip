@@ -25,6 +25,7 @@ import json
 import os
 import re
 import tempfile
+from datetime import datetime, timedelta
 import unittest
 import uuid
 
@@ -46,6 +47,10 @@ PORTAL = open('marketer_portal.html', encoding='utf-8').read()
 def _ip():
     _ip.n = getattr(_ip, 'n', 0) + 1
     return {'X-Forwarded-For': f'203.0.113.{_ip.n % 250 + 1}'}
+
+
+_AYER      = (datetime.utcnow() - timedelta(days=1)).strftime('%Y-%m-%dT00:00:00')
+_EN_UN_MES = (datetime.utcnow() + timedelta(days=30)).strftime('%Y-%m-%dT23:59:59')
 
 
 def _uniq(p):
@@ -267,8 +272,17 @@ class TestQ_RecorridoDelAnunciante(unittest.TestCase):
             'min_per_capita_usd': 0, 'target_categories': '',
             'excluded_categories': '', 'blocked_competitors': '',
             'logo_url': '', 'ad_image_url': '', 'video_url': '',
-            'start_date': '2026-11-05T00:00:00',
-            'end_date': '2026-12-05T23:59:59',
+            # FECHAS RELATIVAS A HOY, NO FIJAS.
+            #
+            # Aqui decia start 2026-11-05 / end 2026-12-05. El 6 de
+            # diciembre de 2026 la campana quedo CADUCADA y
+            # test_Q8_la_segmentacion_elige_al_publico_correcto empezo a
+            # fallar en todas partes —el servidor hacia lo correcto al no
+            # servir una campana vencida; la prueba era la que media mal—.
+            # Una bomba de tiempo: verde hasta el dia 5, roja desde el 6,
+            # sin que nada se hubiera roto.
+            'start_date': _AYER,
+            'end_date': _EN_UN_MES,
             'ad_copy': 'Anuncio ficticio', 'link_url': 'https://example.invalid',
         }
         cuerpo.update(cambios)

@@ -609,6 +609,50 @@ class TestC_LoQueNoPuedeRomperse(Base):
         self.assertEqual(propia.status_code, 200)
         self.assertEqual(ajena.status_code, 404, ajena.text[:200])
 
+    def test_C3b_la_cuenta_de_demostracion_conserva_su_autoridad(self):
+        """EL HUECO QUE HABRIA APARECIDO EN MITAD DE UNA DEMOSTRACION.
+
+        Las dos cuentas designadas por variable de entorno —el revisor de
+        Google Play y la cuenta de demostracion en vivo— ya tenian
+        autoridad elevada de creacion: /organizer/login les devuelve
+        effective_role='organizer' y la puerta antigua miraba ese rol.
+
+        Al pasar la puerta a mirar la ACREDITACION en vez de la etiqueta,
+        esa via se cerro sin querer: la cuenta de demostracion creaba
+        consultas ciudadanas y recibia 403 en las empresariales. Medido en
+        laboratorio un dia antes de una demostracion presencial.
+        _require_campaign_authority ya conservaba estas cuentas; a esta
+        puerta le faltaba la misma linea.
+        """
+        correo, tok, _ = self.ciudadano()
+        previo = main.JC_FULL_DEMO_EMAIL
+        try:
+            main.JC_FULL_DEMO_EMAIL = correo.lower()
+            r = self.client.post('/organizers/debates', headers=self.cab(tok),
+                                 json=self.consulta(creator_type='organization',
+                                                    inst_name='Municipalidad de Santiago'))
+            self.assertEqual(r.status_code, 200, r.text[:300])
+            self.assertEqual(r.json()['debate']['inst_name'],
+                             'Municipalidad de Santiago',
+                             'la cuenta de demostracion no pudo firmar con la '
+                             'institucion que presenta')
+        finally:
+            main.JC_FULL_DEMO_EMAIL = previo
+
+    def test_C3c_y_sin_la_variable_esa_cuenta_no_es_nadie(self):
+        """La autoridad viene de la variable, no del correo en si: si no
+        esta designada, es un ciudadano como cualquier otro."""
+        _, tok, _ = self.ciudadano()
+        previo = main.JC_FULL_DEMO_EMAIL
+        try:
+            main.JC_FULL_DEMO_EMAIL = ''
+            r = self.client.post('/organizers/debates', headers=self.cab(tok),
+                                 json=self.consulta(creator_type='organization',
+                                                    inst_name='Municipalidad de Santiago'))
+            self.assertEqual(r.status_code, 403, r.text[:300])
+        finally:
+            main.JC_FULL_DEMO_EMAIL = previo
+
     def test_C4_el_administrador_sigue_pudiendo_todo(self):
         """La administracion general publica en nombre de quien sea.
 

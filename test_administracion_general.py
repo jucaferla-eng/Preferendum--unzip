@@ -544,17 +544,113 @@ class TestCter_ElSecretoFueraDeLaDireccion(Base):
         self.assertEqual(r.status_code, 200)
         self.assertNotIn('secret', r.text)
 
+    def test_Ct7b_el_traslado_NO_toca_el_scope_que_uvicorn_registra(self):
+        """EL DEFECTO QUE ESTA PREGUNTA DESTAPO, y que era mio.
+
+        La primera version mutaba `request.scope['query_string']`, es
+        decir, EL MISMO diccionario que uvicorn creo para la peticion. Y
+        uvicorn compone su linea de acceso leyendo ese campo DESPUES de
+        que la aplicacion responda. Medido contra un uvicorn real:
+
+            INFO: ... "GET /admin/tier-summary?secret=<EL SECRETO>" 200 OK
+
+        ...para una llamada que NO llevaba el secreto en la direccion. La
+        correccion sacaba la credencial de la URL del cliente y la metia
+        en los registros del servidor. Peor, porque el cliente al menos
+        controla su historial.
+
+        Ahora el middleware pasa una COPIA del scope hacia abajo. Esta
+        prueba lo ejecuta directamente y mira las dos mitades: lo que ve
+        la aplicacion y lo que le queda a uvicorn.
+        """
+        import asyncio
+
+        visto = {}
+
+        async def aplicacion_falsa(scope, receive, send):
+            visto['query_string'] = scope.get('query_string')
+
+        mw = main.TrasladoDelSecretoAdministrativo(aplicacion_falsa)
+        original = {
+            'type': 'http', 'path': '/admin/tier-summary',
+            'query_string': b'',
+            'headers': [(b'x-admin-secret', ADMIN.encode())],
+        }
+        asyncio.get_event_loop().run_until_complete(mw(original, None, None))
+
+        self.assertIn(b'secret=', visto['query_string'],
+                      'la ruta no recibio el secreto trasladado')
+        self.assertEqual(
+            original['query_string'], b'',
+            'el middleware mutó el scope de uvicorn: el secreto acabaria '
+            'en el registro de acceso del servidor')
+
+    def test_Ct7c_con_parametros_previos_tampoco_se_toca_el_original(self):
+        import asyncio
+        visto = {}
+
+        async def aplicacion_falsa(scope, receive, send):
+            visto['qs'] = scope.get('query_string')
+
+        mw = main.TrasladoDelSecretoAdministrativo(aplicacion_falsa)
+        original = {
+            'type': 'http', 'path': '/admin/users/search',
+            'query_string': b'q=%40example.invalid',
+            'headers': [(b'x-admin-secret', ADMIN.encode())],
+        }
+        asyncio.get_event_loop().run_until_complete(mw(original, None, None))
+        self.assertIn(b'q=%40example.invalid', visto['qs'],
+                      'se perdieron los parametros originales')
+        self.assertIn(b'secret=', visto['qs'])
+        self.assertEqual(original['query_string'], b'q=%40example.invalid',
+                         'el scope original quedo contaminado')
+
+    def test_Ct7d_los_agentes_no_mandan_el_secreto_en_la_direccion(self):
+        """La unica fuente RECURRENTE de exposicion que encontramos.
+
+        preferendum_agent.py hacia tres llamadas con
+        `params={"secret": ADMIN_SECRET}` contra el propio despliegue, de
+        modo que la credencial quedaba escrita en el registro de acceso de
+        Render en cada ejecucion del planificador, varias veces al dia.
+
+        Se mira por arbol de sintaxis, no por texto: lo que importa es si
+        una llamada A UNA RUTA /admin/* pone el secreto en `params`. Hay
+        una llamada mas que lo hace, a `/debates/create`, y se deja fuera
+        a proposito: esa ruta NO EXISTE en main.py —la creacion por agente
+        es POST /debates con X-Agent-Secret— asi que lleva fallando con
+        404 desde que se escribio. Corregirla es decidir que deberia hacer
+        el rescate de campanas, no mover una credencial de sitio.
+        """
+        import ast
+        for archivo in ('preferendum_agent.py', 'se_lifestyle_agent.py'):
+            with self.subTest(archivo=archivo):
+                arbol = ast.parse(open(archivo, encoding='utf-8').read())
+                culpables = []
+                for n in ast.walk(arbol):
+                    if not isinstance(n, ast.Call):
+                        continue
+                    params = next((k.value for k in n.keywords if k.arg == 'params'), None)
+                    if params is None or 'secret' not in ast.unparse(params):
+                        continue
+                    destino = ast.unparse(n.args[0]) if n.args else ''
+                    if '/admin/' in destino:
+                        culpables.append(f'{destino} (linea {n.lineno})')
+                self.assertEqual(
+                    culpables, [],
+                    f'{archivo} manda el secreto en la direccion de una ruta '
+                    f'administrativa: {culpables}')
+
     def test_Ct8_el_traslado_corre_ANTES_del_escudo(self):
         """El escudo lee `secret` de la direccion para detectar el senuelo
         (canary). Si el traslado ocurriera despues, un senuelo enviado por
         cabecera no se detectaria. Se comprueba el ORDEN declarado."""
         fuente = open('main.py', encoding='utf-8').read()
-        pos_traslado = fuente.index('async def admin_secret_header_middleware')
+        pos_traslado = fuente.index('app.add_middleware(TrasladoDelSecretoAdministrativo)')
         pos_escudo = fuente.index('async def security_shield_middleware')
         self.assertGreater(
             pos_traslado, pos_escudo,
-            'Starlette hace mas EXTERNO al ultimo declarado: el traslado '
-            'tiene que declararse despues del escudo para correr antes')
+            'Starlette hace mas EXTERNO al ultimo anadido: el traslado '
+            'tiene que anadirse despues del escudo para correr antes')
 
 
 # ══════════════════════════════════════════════════════════════════════
