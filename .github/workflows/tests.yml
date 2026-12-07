@@ -53,6 +53,7 @@ jobs:
                    test_estado_publicacion_consulta test_canal_laboratorio \
                    test_crear_consulta_ciudadana test_administracion_general \
                    test_acreditacion_empresarial test_representacion_empresarial \
+                   test_flujo_empresarial \
                    test_campanas_portal test_cuenta_de_prueba \
                    test_voto_verificacion_facial test_experiencia_movil \
                    test_portales_y_verificacion test_flujos_completos \

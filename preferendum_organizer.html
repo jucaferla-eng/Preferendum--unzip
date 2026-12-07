@@ -1426,7 +1426,7 @@ async function chooseEmpresa() {
     mostrarEstadoSolicitudEmpresarial(est);
     return;
   }
-  _empresaData = { consent:false, docUrl:'', nombre:'', rut:'', telefono:'', empresa:'', bossEmail:'' };
+  _empresaData = { consent:false, docSubido:false, nombre:'', rut:'', cargo:'', telefono:'', empresa:'', pais:'CL', empresaRut:'', bossEmail:'' };
   showEmpresaStep(1);
   document.getElementById('empresa-modal').style.display = 'flex';
 }
@@ -1518,7 +1518,7 @@ function cancelCreate() {
   setPublicSectorMode(false);
 }
 
-let _empresaData = { consent:false, docUrl:'', nombre:'', rut:'', telefono:'', empresa:'', bossEmail:'' };
+let _empresaData = { consent:false, docSubido:false, nombre:'', rut:'', cargo:'', telefono:'', empresa:'', pais:'CL', empresaRut:'', bossEmail:'' };
 
 function _updateStepBars(step) {
   [1,2,3].forEach(n => {
@@ -1558,16 +1558,24 @@ function showEmpresaStep(step) {
     body.innerHTML = `
       <div style="font-size:20px;font-weight:800;color:#fff;margin-bottom:6px;">Tus datos</div>
       <div style="font-size:13px;color:#a0a8c0;margin-bottom:18px;">Ingresa tus datos y sube un documento que acredite tu relación con la empresa (contrato de trabajo, carta del empleador, etc.).</div>
-      <div class="field"><label>Nombre completo</label>${inp('emp-nombre','Tu nombre completo',_empresaData.nombre)}</div>
-      <div class="field"><label>RUT</label>${inp('emp-rut','12.345.678-9',_empresaData.rut)}</div>
+      <div class="field"><label>Tu nombre completo</label>${inp('emp-nombre','Tu nombre completo',_empresaData.nombre)}</div>
+      <div class="field"><label>Tu RUT</label>${inp('emp-rut','12.345.678-9',_empresaData.rut)}</div>
+      <div class="field"><label>Tu cargo en la organización</label>${inp('emp-cargo','Gerente general, representante legal…',_empresaData.cargo)}</div>
       <div class="field"><label>Teléfono</label>${inp('emp-tel','+56 9 1234 5678',_empresaData.telefono,'tel')}</div>
-      <div class="field"><label>Empresa donde trabajas</label>${inp('emp-empresa','Nombre de la empresa',_empresaData.empresa)}</div>
+      <div style="height:1px;background:rgba(255,255,255,0.10);margin:18px 0;"></div>
+      <div style="font-size:13px;color:#a0a8c0;margin-bottom:10px;">Datos de la organización. <strong style="color:#e2e8f0;">Son los que permiten identificarla</strong>: sin país y número tributario no podemos comprobar a quién representas.</div>
+      <div class="field"><label>Razón social</label>${inp('emp-empresa','Nombre legal de la organización',_empresaData.empresa)}</div>
+      <div class="field"><label>País de la organización</label>
+        <select id="emp-pais" style="width:100%;background:#1a2332;border:1px solid rgba(255,255,255,0.15);border-radius:8px;padding:12px 14px;color:#fff;font-size:14px;outline:none;font-family:'Inter',sans-serif;margin-top:6px;">
+          ${['CL','AR','PE','CO','MX','ES','US','BR','UY','EC'].map(c => `<option value="${c}" ${(_empresaData.pais||'CL')===c?'selected':''}>${c}</option>`).join('')}
+        </select></div>
+      <div class="field"><label>Número tributario de la organización</label>${inp('emp-empresa-rut','En Chile, el RUT de la empresa (no el tuyo)',_empresaData.empresaRut)}</div>
       <div class="field">
         <label>Documento acreditador</label>
         <label style="display:flex;align-items:center;gap:10px;cursor:pointer;padding:14px;background:#1a2332;border:1.5px dashed rgba(255,255,255,0.2);border-radius:10px;font-size:13px;color:#a0a8c0;margin-top:6px;">
-          <span id="doc-icon" style="font-size:20px;">${_empresaData.docUrl?'✅':'📎'}</span>
-          <span id="doc-label">${_empresaData.docUrl?'✓ Documento subido':'Subir documento (PDF, JPG, PNG)'}</span>
-          <input type="file" id="emp-doc-file" accept=".pdf,.jpg,.jpeg,.png" style="display:none;" onchange="uploadEmpresaDoc(this)"/>
+          <span id="doc-icon" style="font-size:20px;">${_empresaData.docSubido?'✅':'📎'}</span>
+          <span id="doc-label">${_empresaData.docSubido?'✓ Documento adjuntado':'Adjuntar documento (PDF, JPG, PNG o WEBP · máx. 10 MB)'}</span>
+          <input type="file" id="emp-doc-file" accept=".pdf,.jpg,.jpeg,.png,.webp" style="display:none;" onchange="uploadEmpresaDoc(this)"/>
         </label>
       </div>
       <div id="emp-err2" style="color:#f87171;font-size:13px;margin-bottom:8px;display:none;"></div>
@@ -1576,15 +1584,15 @@ function showEmpresaStep(step) {
   } else if (step === 3) {
     document.getElementById('empresa-back-btn').onclick = () => showEmpresaStep(2);
     body.innerHTML = `
-      <div style="font-size:20px;font-weight:800;color:#fff;margin-bottom:6px;">Autorización del Jefe</div>
-      <div style="font-size:13px;color:#a0a8c0;margin-bottom:18px;">Se enviará un correo a tu jefe o representante para que autorice tu uso en representación de la empresa.</div>
+      <div style="font-size:20px;font-weight:800;color:#fff;margin-bottom:6px;">¿Alguien debe confirmar tu cargo?</div>
+      <div style="font-size:13px;color:#a0a8c0;margin-bottom:18px;">Si tu cargo lo autoriza un superior, indica su correo y le pediremos que lo confirme. <strong style="color:#e2e8f0;">Si tú representas legalmente a la organización, deja el campo en blanco</strong>: Preferendum revisará tus antecedentes igualmente.</div>
       <div class="field">
-        <label>Correo del jefe o representante</label>
+        <label>Correo de tu superior <span style="color:#64748b;font-weight:400;">(opcional)</span></label>
         <input type="email" id="emp-boss-email" placeholder="jefe@empresa.com" value="${_empresaData.bossEmail}" style="width:100%;background:#1a2332;border:1px solid rgba(255,255,255,0.15);border-radius:8px;padding:12px 14px;color:#fff;font-size:14px;outline:none;font-family:'Inter',sans-serif;margin-top:6px;"/>
       </div>
       <div style="background:rgba(99,102,241,0.08);border:1px solid rgba(99,102,241,0.2);border-radius:12px;padding:14px;margin-bottom:20px;">
         <div style="font-size:12px;color:#a0a8c0;line-height:1.8;">
-          📧 <strong style="color:#e2e8f0;">Tu jefe recibirá un correo con:</strong><br/>
+          📧 <strong style="color:#e2e8f0;">Si indicas un superior, recibirá un correo con:</strong><br/>
           &nbsp;&nbsp;• Los términos y condiciones de Preferendum<br/>
           &nbsp;&nbsp;• Tu nombre y la empresa que representas<br/>
           &nbsp;&nbsp;• Un enlace para autorizar o rechazar tu solicitud
@@ -1604,13 +1612,42 @@ function empresaNext(fromStep) {
     _empresaData.consent = true;
     showEmpresaStep(2);
   } else if (fromStep === 2) {
-    _empresaData.nombre   = document.getElementById('emp-nombre').value.trim();
-    _empresaData.rut      = document.getElementById('emp-rut').value.trim();
-    _empresaData.telefono = document.getElementById('emp-tel').value.trim();
-    _empresaData.empresa  = document.getElementById('emp-empresa').value.trim();
+    _empresaData.nombre     = document.getElementById('emp-nombre').value.trim();
+    _empresaData.rut        = document.getElementById('emp-rut').value.trim();
+    _empresaData.cargo      = document.getElementById('emp-cargo').value.trim();
+    _empresaData.telefono   = document.getElementById('emp-tel').value.trim();
+    _empresaData.empresa    = document.getElementById('emp-empresa').value.trim();
+    _empresaData.pais       = document.getElementById('emp-pais').value;
+    _empresaData.empresaRut = document.getElementById('emp-empresa-rut').value.trim();
     const err = document.getElementById('emp-err2');
-    if (!_empresaData.nombre || !_empresaData.rut || !_empresaData.empresa) {
-      err.textContent = 'Nombre, RUT y empresa son obligatorios.';
+    // UN MENSAJE POR CAMPO, Y QUE DIGA QUE FALTA. El anterior era
+    // «Nombre, RUT y empresa son obligatorios» para cualquier hueco, y
+    // ademas no pedia los datos que de verdad hacen falta para acreditar:
+    // sin pais ni numero tributario de la organizacion la solicitud llega
+    // al panel «sin identificar» y no se puede aprobar.
+    const falta = [];
+    if (!_empresaData.nombre)     falta.push('tu nombre completo');
+    if (!_empresaData.rut)        falta.push('tu RUT');
+    if (!_empresaData.cargo)      falta.push('tu cargo en la organización');
+    if (!_empresaData.empresa)    falta.push('la razón social de la organización');
+    if (!_empresaData.empresaRut) falta.push('el número tributario de la organización');
+    if (falta.length) {
+      err.textContent = (falta.length === 1)
+        ? `Falta ${falta[0]}.`
+        : `Faltan: ${falta.slice(0, -1).join(', ')} y ${falta[falta.length - 1]}.`;
+      err.style.display = 'block';
+      return;
+    }
+    const soloAlnum = t => t.replace(/[^0-9A-Za-z]/g, '').toUpperCase();
+    if (soloAlnum(_empresaData.empresaRut) === soloAlnum(_empresaData.rut)) {
+      err.textContent = 'El número tributario de la organización es el mismo que '
+        + 'el tuyo. Necesitamos el de la empresa, no el de la persona.';
+      err.style.display = 'block';
+      return;
+    }
+    if (!_empresaData.docSubido) {
+      err.textContent = 'Falta adjuntar el documento que acredita tu cargo '
+        + '(contrato, poder notarial o certificado de vigencia).';
       err.style.display = 'block';
       return;
     }
@@ -1620,31 +1657,58 @@ function empresaNext(fromStep) {
 }
 
 async function uploadEmpresaDoc(fileInput) {
+  // IBA A LA RUTA EQUIVOCADA. Subia a /upload/image, que solo acepta
+  // imagenes —asi que un PDF moria con «Only image files allowed» despues
+  // de que esta misma pantalla prometiera «PDF, JPG, PNG»— y ademas
+  // comprime a 800 px, con lo que la foto de un contrato llegaba
+  // ilegible. Y el enlace resultante viajaba como `document_url`, un
+  // campo que el servidor NO LEE: aunque la subida funcionara, el
+  // documento se perdia y quien revisaba veia «NO adjuntado».
+  //
+  // /organizer/upload-cargo-doc lo guarda de verdad, con su huella, y es
+  // lo que abre el panel de acreditaciones.
   const file = fileInput.files[0];
   if (!file) return;
-  document.getElementById('doc-label').textContent = 'Subiendo…';
+  const etiqueta = document.getElementById('doc-label');
+  const icono    = document.getElementById('doc-icon');
+  etiqueta.textContent = 'Subiendo…';
   const fd = new FormData();
   fd.append('file', file);
   try {
-    const r = await fetch(`${API}/upload/image`, {method:'POST', headers:{'Authorization':'Bearer '+token}, body:fd});
-    const d = await r.json();
-    if (d.url) {
-      _empresaData.docUrl = d.url;
-      document.getElementById('doc-label').textContent = '✓ Documento subido';
-      document.getElementById('doc-icon').textContent = '✅';
+    const r = await fetch(`${API}/organizer/upload-cargo-doc`,
+      {method:'POST', headers:{'Authorization':'Bearer '+token}, body:fd});
+    const d = await r.json().catch(() => ({}));
+    if (r.ok && d.ok) {
+      _empresaData.docSubido = true;
+      etiqueta.textContent = `✓ ${d.tipo || 'Documento'} adjuntado (${Math.round((d.bytes||0)/1024)} KB)`;
+      icono.textContent = '✅';
     } else {
-      document.getElementById('doc-label').textContent = '❌ Error al subir';
+      // El motivo REAL del servidor, no «Error al subir». Ahi se explica si
+      // es el formato, el tamano o que llego vacio.
+      _empresaData.docSubido = false;
+      etiqueta.textContent = d.detail || `No se pudo adjuntar (error ${r.status}).`;
+      icono.textContent = '⚠️';
     }
   } catch(e) {
-    document.getElementById('doc-label').textContent = '❌ Error de conexión';
+    _empresaData.docSubido = false;
+    etiqueta.textContent = 'No hubo conexión al adjuntar. Revisa tu red e inténtalo otra vez.';
+    icono.textContent = '⚠️';
   }
+  fileInput.value = '';
 }
 
 async function submitEmpresaVerify() {
   _empresaData.bossEmail = document.getElementById('emp-boss-email').value.trim();
   const err = document.getElementById('emp-err3');
-  if (!_empresaData.bossEmail || !_empresaData.bossEmail.includes('@')) {
-    err.textContent = 'Ingresa un correo de jefe válido.';
+  // EL JEFE ES OPCIONAL, Y AQUI SE EXIGIA. La pantalla dice «deja el campo
+  // en blanco si representas legalmente a la organizacion» y acto seguido
+  // el boton respondia «Ingresa un correo de jefe valido»: el
+  // representante legal de su propia empresa no podia terminar la
+  // solicitud sin inventarse un correo.
+  if (_empresaData.bossEmail && !_empresaData.bossEmail.includes('@')) {
+    err.textContent = '«' + _empresaData.bossEmail + '» no parece un correo '
+      + 'electrónico. Déjalo en blanco si tú mismo representas legalmente a '
+      + 'la organización.';
     err.style.display = 'block';
     return;
   }
@@ -1653,34 +1717,58 @@ async function submitEmpresaVerify() {
   btn.disabled = true;
   btn.textContent = 'Enviando…';
 
+  // SE DABA POR ENVIADA SIEMPRE. El `catch` se tragaba el error y la
+  // respuesta no se miraba: un 400 por un dato que falta pintaba la misma
+  // pantalla de «Solicitud enviada ✅», de modo que la persona se quedaba
+  // esperando una revision que nunca habia empezado.
+  let d = {};
   try {
-    await fetch(`${API}/organizer/empresa-verify`, {
+    const r = await fetch(`${API}/organizer/empresa-verify`, {
       method:'POST',
       headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},
       body:JSON.stringify({
         full_name:    _empresaData.nombre,
         rut:          _empresaData.rut,
+        cargo:        _empresaData.cargo,
         phone:        _empresaData.telefono,
         company_name: _empresaData.empresa,
+        country:      _empresaData.pais,
+        company_rut:  _empresaData.empresaRut,
         boss_email:   _empresaData.bossEmail,
-        document_url: _empresaData.docUrl,
         consent:      _empresaData.consent
       })
     });
-  } catch(e) { /* non-blocking */ }
+    d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.ok) {
+      err.textContent = d.detail || ('No se pudo enviar la solicitud (error '
+        + r.status + '). Revisa los datos e inténtalo otra vez.');
+      err.style.display = 'block';
+      btn.disabled = false;
+      btn.textContent = 'Enviar solicitud ✓';
+      return;
+    }
+  } catch(e) {
+    err.textContent = 'No hubo conexión al enviar la solicitud. Revisa tu red '
+      + 'e inténtalo otra vez: no se ha enviado nada.';
+    err.style.display = 'block';
+    btn.disabled = false;
+    btn.textContent = 'Enviar solicitud ✓';
+    return;
+  }
 
   _updateStepBars(3);
   document.getElementById('empresa-step-indicator').textContent = '✓ COMPLETADO';
   document.getElementById('empresa-back-btn').style.display = 'none';
+  // Lo que se promete lo dice el servidor: si no hay superior a quien
+  // avisar, no se anuncia un correo que nadie va a recibir.
+  const aviso = _escaparHtml(d.message || '');
   document.getElementById('empresa-step-body').innerHTML = `
     <div style="text-align:center;padding:20px 0;">
       <div style="font-size:52px;margin-bottom:16px;">✅</div>
       <div style="font-size:21px;font-weight:800;color:#fff;margin-bottom:8px;">Solicitud enviada</div>
       <div style="font-size:14px;color:#a0a8c0;margin-bottom:28px;line-height:1.6;">
-        Tu jefe recibirá un correo para autorizar tu cargo, y <b>Preferendum
-        revisará la acreditación de la empresa</b>. Te avisaremos por correo
-        en cuanto haya una decisión.<br/><br/>
-        Hasta entonces no puedes publicar en nombre de la empresa, pero
+        ${aviso}<br/><br/>
+        Hasta entonces no puedes publicar en nombre de la organización, pero
         <b>sí puedes crear consultas ciudadanas</b>.
       </div>
       <button onclick="continueAsEmpresa()" style="width:100%;padding:15px;background:#6366f1;color:#fff;border:none;border-radius:12px;font-size:15px;font-weight:700;cursor:pointer;font-family:'Inter',sans-serif;">Crear una consulta ciudadana →</button>

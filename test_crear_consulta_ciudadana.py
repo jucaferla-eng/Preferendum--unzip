@@ -315,6 +315,15 @@ class TestB_LaEmpresaExigeAcreditacion(Base):
         r = self.client.post('/organizer/empresa-verify', headers=self.cab(tok),
                              json={'full_name': 'Persona Prueba', 'rut': _rut(),
                                    'company_name': 'Horizonte SpA',
+                                   # El pais y el numero tributario de la
+                                   # EMPRESA pasan a ser obligatorios: son lo
+                                   # que la identifica, y sin ellos la
+                                   # solicitud llegaba al panel «sin
+                                   # identificar» y no se podia aprobar. Lo
+                                   # encontro JC el 6 de diciembre probando
+                                   # desde su telefono.
+                                   'country': 'CL',
+                                   'company_rut': '76.123.456-K',
                                    'boss_email': 'jefe@example.invalid',
                                    'consent': True, 'cargo': 'gerente'})
         self.assertEqual(r.status_code, 200, r.text[:300])
@@ -322,6 +331,10 @@ class TestB_LaEmpresaExigeAcreditacion(Base):
         self.assertTrue(main._es_organizacion(p.org_type))
         self.assertEqual(p.status, 'pending')
         self.assertFalse(r.json().get('puede_crear_consultas_empresariales'))
+        # Y llega IDENTIFICADA, que es la mitad que faltaba: una solicitud
+        # sin empresa vinculada es una que nadie puede aprobar.
+        self.assertTrue(r.json().get('empresa_identificada'))
+        self.assertIsNotNone(p.company_id)
 
     def test_B8_aprobada_por_el_administrador_ya_publica_como_empresa(self):
         correo, tok, uid = self.ciudadano()

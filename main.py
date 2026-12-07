@@ -17,7 +17,7 @@ En memoria del Socio Fundador José Ignacio Fernández (1989–2024)
 """
 
 from __future__ import annotations
-import os, json, hashlib, random, string, re, base64, uuid, time
+import os, json, hashlib, random, secrets, string, re, base64, uuid, time
 import urllib.request, urllib.error, smtplib
 import requests as _requests
 import boto3
@@ -11328,6 +11328,7 @@ def _perfil_de_organizador(user: User, db: Session,
 def _solicitar_cuenta_empresarial(user: User, db: Session, *, org_type: str,
                                   company_name: str = '', company_rut: str = '',
                                   company_web: str = '', cargo: str = '',
+                                  country: str = '',
                                   motivo: str = 'solicitud de representacion empresarial'):
     """Convierte el perfil de una persona en una SOLICITUD empresarial.
 
@@ -11356,11 +11357,45 @@ def _solicitar_cuenta_empresarial(user: User, db: Session, *, org_type: str,
     perfil.status           = 'pending'
     perfil.rejection_reason = ''
     perfil.approved_at      = None
+
+    # LA EMPRESA SE IDENTIFICA AQUI, AL SOLICITAR. ANTES NO SE IDENTIFICABA
+    # NUNCA, Y POR ESO LA ACREDITACION ERA IMPOSIBLE DE APROBAR.
+    #
+    # Lo encontro JC probando desde su telefono: recibia el codigo de
+    # seguridad, pulsaba aprobar, y el panel respondia que la empresa
+    # figuraba «sin identificar». La causa es que
+    # _aplicar_decision_acreditacion se niega -con razon- a aprobar una
+    # organizacion sin `company_id`, y nadie lo rellenaba jamas: esta
+    # funcion guardaba la razon social y el RUT como TEXTO en el perfil,
+    # pero no resolvia la fila de `companies`.
+    #
+    # La identidad de una empresa es (pais, identificacion tributaria), no
+    # su nombre. Con esos dos datos _resolver_empresa crea o reutiliza la
+    # fila -el indice unico impide duplicarla- y el perfil queda vinculado,
+    # de modo que quien revisa ve la empresa identificada y puede decidir.
+    #
+    # Si faltan los datos, el perfil queda pendiente igual y la revision
+    # sigue siendo posible a mano desde el panel con `crear_empresa`: no se
+    # bloquea a nadie por un formulario antiguo.
+    pais = (country or user.country or '').strip().upper()
+    tax = (company_rut or '').strip()
+    if pais and _norm_tax_id(tax) and (company_name or perfil.company_name):
+        tax_ok = _verify_company_rut(tax)['valid'] if pais == 'CL' else False
+        empresa, _creada = _resolver_empresa(
+            db, country=pais, tax_id=tax,
+            name=(company_name or perfil.company_name),
+            verified_tax_id=tax_ok, user_id=user.id)
+        if empresa is not None:
+            # Nunca se mueve en silencio a un representante de una empresa
+            # a otra: eso lo decide una revision, no un formulario.
+            if not perfil.company_id:
+                perfil.company_id = empresa.id
+            perfil.rut_verified = bool(tax_ok)
     db.commit()
     _notificar_revision_acreditacion(
         perfil_tipo='organizador', user_id=user.id,
         company_id=perfil.company_id, company_name=perfil.company_name or '',
-        country=(user.country or ''),
+        country=(pais or user.country or ''),
         tax_id_norm=_norm_tax_id(perfil.company_rut or ''),
         cargo=perfil.cargo or '',
         tiene_documento=bool(perfil.cargo_doc_hash), motivo=motivo)
@@ -12322,18 +12357,30 @@ def organizer_login_v2(data: LoginInput, db: Session = Depends(get_db)):
 
 class EmpresaVerifyInput(BaseModel):
     full_name:    str
-    rut:          str
+    rut:          str                  # el RUT de la PERSONA, no el de la empresa
     phone:        str = ''
     company_name: str
-    boss_email:   str
-    document_url: str = ''
+    # EL JEFE PASA A SER OPCIONAL. Era obligatorio, y eso dejaba fuera al
+    # caso mas comun de todos: el dueño o representante legal de una
+    # empresa que se acredita a si mismo. No tiene jefe a quien pedir
+    # permiso, y la pantalla le obligaba a inventarse un correo. Sin jefe,
+    # la solicitud va directa a la acreditacion de Preferendum, que es la
+    # via que decide de verdad.
+    boss_email:   str = ''
     consent:      bool = False
-    # Opcionales, para que la solicitud llegue a la revision con los datos
-    # que hacen falta para decidir. Si no vienen se usa 'company', que es
-    # lo que este asistente del portal siempre ha significado.
     org_type:     str = 'company'
-    company_rut:  str = ''
-    cargo:        str = ''
+    # LO QUE FALTABA PARA PODER APROBAR. Una empresa se identifica por
+    # (pais, identificacion tributaria); sin esos dos datos el perfil
+    # nunca se vincula a una fila de `companies` y la acreditacion es
+    # imposible de aprobar —que es exactamente lo que le pasaba a JC—.
+    country:      str = ''
+    company_rut:  str = ''             # el RUT/identificacion de la EMPRESA
+    cargo:        str = ''             # el cargo real, no el RUT
+    company_web:  str = ''
+    # `document_url` se retira: el asistente subia el documento a
+    # /upload/image y mandaba aqui el enlace, y este campo NO SE LEIA EN
+    # NINGUNA PARTE. El documento se adjunta por /organizer/upload-cargo-doc,
+    # que si lo guarda y es lo que ve quien revisa.
 
 @app.post('/organizer/empresa-verify')
 def organizer_empresa_verify(
@@ -12356,47 +12403,91 @@ def organizer_empresa_verify(
     Ahora hace las dos: deja el perfil PENDIENTE y avisa a quien revisa,
     ademas de mandar el correo al jefe como siempre.
     """
+    # MENSAJES QUE SE ENTIENDEN. Los de antes eran telegramas («Correo del
+    # jefe inválido») que no decian ni que falta ni como arreglarlo.
     if not data.consent:
-        raise HTTPException(400, 'Debes aceptar los términos y condiciones')
-    if not data.boss_email or '@' not in data.boss_email:
-        raise HTTPException(400, 'Correo del jefe inválido')
+        raise HTTPException(400,
+            'Para continuar tienes que aceptar los términos de uso: con ellos '
+            'declaras que representas realmente a esta organización.')
+    if not (data.company_name or '').strip():
+        raise HTTPException(400,
+            'Falta la razón social de la organización que representas.')
+    pais = (data.country or user.country or '').strip().upper()
+    if not pais:
+        raise HTTPException(400,
+            'Falta el país de la organización. Es parte de su identificación: '
+            'una empresa se identifica por su país y su número tributario.')
+    if not _norm_tax_id(data.company_rut or ''):
+        raise HTTPException(400,
+            'Falta el número tributario de la organización (en Chile, el RUT '
+            'de la empresa — no el tuyo). Sin él no podemos comprobar a quién '
+            'representas y la acreditación no se puede aprobar.')
+    if not (data.cargo or '').strip():
+        raise HTTPException(400,
+            'Falta tu cargo en la organización (por ejemplo: gerente general, '
+            'representante legal, jefa de comunicaciones).')
+    # El jefe es OPCIONAL, pero si se indica tiene que ser un correo.
+    jefe = (data.boss_email or '').strip()
+    if jefe and '@' not in jefe:
+        raise HTTPException(400,
+            f'«{jefe}» no parece un correo electrónico. Déjalo en blanco si '
+            'tú mismo eres quien representa legalmente a la organización.')
+    if jefe and _same_email(jefe, user.email):
+        # Nadie se autoriza a si mismo, tampoco por este camino.
+        raise HTTPException(400,
+            'No puedes indicarte a ti mismo como tu superior. Deja el campo en '
+            'blanco si eres quien representa legalmente a la organización: '
+            'Preferendum revisará tus antecedentes igualmente.')
 
     perfil = _solicitar_cuenta_empresarial(
         user, db,
         org_type=(data.org_type or 'company'),
         company_name=data.company_name,
-        company_rut=(data.company_rut or data.rut or ''),
+        # Ya NO se cae al RUT de la persona cuando falta el de la empresa:
+        # eso guardaba la identidad de un ciudadano como si fuera la de una
+        # sociedad. Ahora el de la empresa es obligatorio.
+        company_rut=data.company_rut,
+        company_web=data.company_web,
         cargo=data.cargo,
+        country=pais,
         motivo='asistente de CREAR CONSULTA / Empresa')
 
-    token = hashlib.sha256(
-        f'{user.id}-{data.boss_email}-{datetime.utcnow()}'.encode()
-    ).hexdigest()[:32]
+    token = ''
+    if jefe:
+        token = secrets.token_urlsafe(32)
+        db.add(AuthorizationRequest(
+            employee_user_id = user.id,
+            employee_name    = data.full_name,
+            employee_email   = user.email,
+            supervisor_email = jefe,
+            token            = token,
+        ))
+        db.commit()
+        bg.add_task(
+            _send_supervisor_authorization_email,
+            supervisor_email = jefe,
+            employee_name    = data.full_name,
+            employee_email   = user.email,
+            company          = data.company_name,
+            # ERA `f'RUT {data.rut}'`. Al jefe le llegaba el RUT del
+            # solicitante en el hueco donde dice el CARGO, de modo que el
+            # correo pedia autorizar a «12.345.678-9» como puesto de
+            # trabajo. Ahora va el cargo que la persona declara.
+            cargo            = data.cargo,
+            token            = token,
+            role             = 'organizer',
+        )
 
-    db.add(AuthorizationRequest(
-        employee_user_id = user.id,
-        employee_name    = data.full_name,
-        employee_email   = user.email,
-        supervisor_email = data.boss_email,
-        token            = token,
-    ))
-    db.commit()
-
-    bg.add_task(
-        _send_supervisor_authorization_email,
-        supervisor_email = data.boss_email,
-        employee_name    = data.full_name,
-        employee_email   = user.email,
-        company          = data.company_name,
-        cargo            = f'RUT {data.rut}',
-        token            = token,
-        role             = 'organizer',
-    )
     return {'ok': True,
-            'message': ('Solicitud enviada. Tu jefe recibirá un correo para '
-                        'autorizar tu cargo, y Preferendum revisará la '
-                        'acreditación de la empresa.'),
+            'message': (('Solicitud enviada. Tu superior recibirá un correo '
+                         'para confirmar tu cargo, y Preferendum revisará la '
+                         'acreditación de la organización.') if jefe else
+                        ('Solicitud enviada. Preferendum revisará la '
+                         'acreditación de la organización y te avisará por '
+                         'correo.')),
             'estado': perfil.status,
+            'empresa_identificada': bool(perfil.company_id),
+            'se_aviso_al_superior': bool(jefe),
             'puede_crear_consultas_empresariales': False}
 
 
@@ -12406,34 +12497,172 @@ async def upload_cargo_doc(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Sube el documento que acredita el cargo (contrato, poder notarial, etc.)"""
+    """Sube el documento que acredita el cargo (contrato, poder notarial, etc.)
+
+    ESTA ES LA RUTA BUENA, Y EL ASISTENTE NO LA USABA. El formulario de
+    CREAR CONSULTA → Empresa subia el documento a /upload/image, que:
+      · rechaza todo lo que no sea una imagen, de modo que un PDF moria con
+        «Only image files allowed» despues de que la pantalla prometiera
+        «PDF, JPG, PNG»;
+      · y comprime a 800 px y JPEG de calidad 70, con lo que la foto de un
+        contrato llegaba ilegible.
+    Y lo peor: el enlace resultante viajaba como `document_url`, un campo
+    que el servidor NO LEE EN NINGUNA PARTE. Aunque la subida funcionara,
+    el documento se perdia y quien revisaba veia «NO adjuntado».
+
+    Limites explicitos y mensajes que se entienden: lo que fallaba antes
+    decia «Error al subir» y no habia forma de saber por que.
+    """
     contents = await file.read()
-    if file.content_type not in ['image/jpeg','image/png','image/webp','application/pdf']:
-        raise HTTPException(400, 'Solo JPG, PNG o PDF')
-    profile = db.query(OrganizerProfile).filter(OrganizerProfile.user_id == user.id).first()
-    if not profile:
-        raise HTTPException(404, 'Perfil de organizador no encontrado')
+    TIPOS = {'image/jpeg': 'JPG', 'image/png': 'PNG',
+             'image/webp': 'WEBP', 'application/pdf': 'PDF'}
+    if file.content_type not in TIPOS:
+        raise HTTPException(400,
+            f'Ese archivo es «{file.content_type or "de tipo desconocido"}». '
+            'Adjunta el documento en PDF, JPG, PNG o WEBP.')
+    MAXIMO = 10 * 1024 * 1024
+    if len(contents) > MAXIMO:
+        raise HTTPException(400,
+            f'El documento pesa {len(contents) / 1024 / 1024:.1f} MB y el '
+            'máximo son 10 MB. Si es una foto, hazla con menos resolución; '
+            'si es un PDF escaneado, redúcelo antes de adjuntarlo.')
+    if not contents:
+        raise HTTPException(400, 'El archivo llegó vacío. Vuelve a adjuntarlo.')
+    # Antes exigia un perfil preexistente y respondia 404 a quien no lo
+    # tuviera. Un ciudadano que esta justo solicitando su cuenta
+    # empresarial puede no tenerlo todavia: se le crea el suyo de persona,
+    # igual que hace /organizer/status.
+    profile = _perfil_de_organizador(user, db, crear_como_ciudadano=True)
     profile.cargo_doc_hash  = hashlib.sha256(contents).hexdigest()
     profile.cargo_doc_bytes = base64.b64encode(contents).decode()
     db.commit()
-    return {'ok': True, 'message': 'Documento recibido. Será revisado en 1-2 días hábiles.'}
+    return {'ok': True, 'tipo': TIPOS[file.content_type],
+            'bytes': len(contents),
+            'message': 'Documento recibido. Lo revisará Preferendum junto con '
+                       'el resto de tus antecedentes.'}
 
 
-@app.get('/organizer/authorize/{token}')
+# Un enlace de autorizacion no puede valer para siempre. Antes no caducaba
+# nunca: un correo reenviado o filtrado seguia siendo valido meses despues.
+_DIAS_VALIDEZ_AUTORIZACION = 7
+
+
+def _escape_html(texto) -> str:
+    """Lo que escribe el solicitante se PINTA en la pantalla del superior.
+
+    El nombre y el correo vienen de un formulario, asi que son texto de un
+    desconocido: sin escapar, quien solicita elegiria el HTML que ve su
+    jefe. No se usa aqui ninguna plantilla con autoescape, de modo que
+    esto tiene que ser explicito.
+    """
+    import html as _html
+    return _html.escape(str(texto or ''), quote=True)
+
+
+
+def _pagina_de_autorizacion(titulo, cuerpo, acciones=''):
+    """La pantalla que ve un superior al pulsar el enlace de un correo.
+
+    LAS DOS RUTAS DEVOLVIAN UN JSON —la de consultas y la de campañas—, con
+    el token escrito dentro. La de consultas es la que recorrio JC; la de
+    anunciantes es la misma funcion una pantalla mas abajo, con el mismo
+    defecto, de modo que se arreglan las dos con la misma plantilla en vez
+    de dejar media correccion.
+    """
+
+    return HTMLResponse(headers=_SIN_CACHE, content=f"""<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Preferendum — Autorización</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{ margin:0; background:#090D18; color:#F0F4FF; min-height:100vh;
+         font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
+         display:flex; align-items:center; justify-content:center; padding:24px; }}
+  .tarjeta {{ background:#10172A; border:1px solid #1E293B; border-radius:18px;
+             padding:28px 24px; max-width:460px; width:100%; }}
+  .marca {{ font-size:13px; letter-spacing:.18em; text-transform:uppercase;
+           color:#64748B; margin-bottom:18px; }}
+  h1 {{ font-size:21px; margin:0 0 14px; line-height:1.3; }}
+  p {{ font-size:15px; line-height:1.65; color:#CBD5E1; margin:0 0 14px; }}
+  .dato {{ background:#0B1222; border:1px solid #1E293B; border-radius:10px;
+          padding:13px 15px; margin:16px 0; font-size:14px; line-height:1.8; }}
+  .dato b {{ color:#F0F4FF; }}
+  .aviso {{ font-size:13px; color:#94A3B8; border-left:3px solid #1D4ED8;
+           padding-left:12px; margin-top:18px; line-height:1.6; }}
+  a.btn {{ display:block; text-align:center; background:#1D4ED8; color:#fff;
+          text-decoration:none; border-radius:11px; padding:14px; font-weight:700;
+          margin-top:18px; }}
+</style></head><body><div class="tarjeta">
+<div class="marca">preferendum</div>
+<h1>{titulo}</h1>
+{cuerpo}{acciones}
+</div></body></html>""")
+
+
+def _autorizacion_caducada(req) -> bool:
+    if not req or not req.created_at:
+        return False
+    return (datetime.utcnow() - req.created_at).days >= _DIAS_VALIDEZ_AUTORIZACION
+
+
+@app.get('/organizer/authorize/{token}', response_class=HTMLResponse)
 def supervisor_authorization_page(token: str, db: Session = Depends(get_db)):
-    """Link que recibe el jefe en su email — muestra quién quiere autorización."""
+    """La pantalla que ve el superior al pulsar el enlace del correo.
+
+    DEVOLVIA UN JSON. Quien pulsaba «Autorizar» en el correo se encontraba
+    con `{"employee_name": ..., "token": "..."}` en la pantalla del
+    telefono —ni confirmacion, ni boton, ni forma de saber que hacer—. Y
+    ademas repetia el token en el cuerpo, que es el tipo de dato que no
+    conviene dejar escrito en una pagina que puede acabar en una captura.
+
+    Lo que NO cambia, porque ya estaba bien: este enlace no autoriza nada
+    por si solo. Autorizar es un POST que exige la sesion del superior,
+    que su perfil este aprobado, que tenga selfie verificada, que
+    pertenezca a la MISMA empresa y que no sea el propio solicitante. El
+    enlace solo identifica la solicitud.
+    """
     req = db.query(AuthorizationRequest).filter(
-        AuthorizationRequest.token == token,
-        AuthorizationRequest.status == 'pending'
-    ).first()
+        AuthorizationRequest.token == token).first()
+
+    pagina = _pagina_de_autorizacion
+
     if not req:
-        raise HTTPException(404, 'Link de autorización inválido o ya usado')
-    return {
-        'employee_name':  req.employee_name,
-        'employee_email': req.employee_email,
-        'token':          token,
-        'message':        f'{req.employee_name} solicita autorización para crear consultas en Preferendum',
-    }
+        return pagina('Este enlace no es válido',
+            '<p>No encontramos ninguna solicitud con este enlace. Puede que se '
+            'haya copiado incompleto, o que la solicitud se haya retirado.</p>'
+            '<p>Si esperabas autorizar a alguien de tu organización, pídele que '
+            'vuelva a enviarte la solicitud desde Preferendum.</p>')
+
+    if req.status != 'pending':
+        resuelto = ('autorizada' if req.status == 'approved' else 'rechazada')
+        return pagina(f'Esta solicitud ya fue {resuelto}',
+            f'<p>La solicitud de <b>{_escape_html(req.employee_name or "")}</b> '
+            f'ya fue {resuelto}, así que este enlace ya no hace nada.</p>'
+            '<p>Cada enlace sirve una sola vez.</p>')
+
+    if _autorizacion_caducada(req):
+        return pagina('Este enlace ha caducado',
+            f'<p>Los enlaces de autorización caducan a los '
+            f'{_DIAS_VALIDEZ_AUTORIZACION} días por seguridad, y este ya los '
+            'ha cumplido.</p>'
+            '<p>Pídele a la persona que vuelva a enviarte la solicitud desde '
+            'Preferendum y te llegará un enlace nuevo.</p>')
+
+    return pagina(
+        'Te piden autorizar a una persona de tu organización',
+        f'<p><b>{_escape_html(req.employee_name or "")}</b> solicita '
+        'autorización para crear consultas en Preferendum en nombre de tu '
+        'organización.</p>'
+        f'<div class="dato">Persona: <b>{_escape_html(req.employee_name or "")}</b><br>'
+        f'Correo: <b>{_escape_html(req.employee_email or "")}</b></div>'
+        '<p>Para autorizarla tienes que entrar con <b>tu propia cuenta</b> de '
+        'Preferendum. No basta con tener este enlace: comprobamos que tu cuenta '
+        'esté acreditada, que tengas tu identidad verificada y que pertenezcas a '
+        'la misma organización.</p>'
+        '<div class="aviso">Si no conoces a esta persona o no trabaja contigo, '
+        'no hagas nada: sin tu autorización la solicitud no avanza.</div>',
+        '<a class="btn" href="/voter">Entrar con mi cuenta →</a>')
 
 
 @app.post('/organizer/authorize/{token}')
@@ -12445,7 +12674,15 @@ def supervisor_approve(token: str, action: str, db: Session = Depends(get_db),
         AuthorizationRequest.status == 'pending'
     ).first()
     if not req:
-        raise HTTPException(404, 'Solicitud no encontrada')
+        raise HTTPException(404,
+            'No encontramos esta solicitud. Puede que ya se haya resuelto o '
+            'que el enlace esté incompleto.')
+    # Un enlace caducado tampoco autoriza, ni aunque siga 'pending'.
+    if _autorizacion_caducada(req):
+        raise HTTPException(403,
+            f'Este enlace de autorización caducó: valen '
+            f'{_DIAS_VALIDEZ_AUTORIZACION} días. Pídele a la persona que vuelva '
+            'a enviarte la solicitud.')
 
     sup_profile = db.query(OrganizerProfile).filter(OrganizerProfile.user_id == user.id).first()
     if not sup_profile or not sup_profile.is_supervisor:
@@ -12501,9 +12738,53 @@ def supervisor_approve(token: str, action: str, db: Session = Depends(get_db),
             OrganizerProfile.user_id == req.employee_user_id
         ).first()
         if emp_profile:
+            estado_previo = emp_profile.status
             emp_profile.supervisor_user_id = user.id
             emp_profile.supervisor_name    = user.name
             emp_profile.status             = 'approved'
+
+            # EL NOMBRE CON EL QUE FIRMARA, A LA EMPRESA VERIFICADA.
+            #
+            # Aprobar aqui concede acreditacion empresarial, y con ella el
+            # derecho a firmar consultas con la razon social del perfil.
+            # Esa razon social es TEXTO LIBRE que escribio el solicitante:
+            # por este camino nadie la revisa —el superior ve el nombre y
+            # el correo de la persona, no lo que declaro como empresa—, de
+            # modo que un empleado de una empresa acreditada podia
+            # declararse «Volkswagen Chile» con el RUT correcto de la suya
+            # y acabar firmando con ese nombre. Por la via administrativa
+            # no ocurre, porque ahi un administrador compara el nombre con
+            # los documentos.
+            #
+            # La identidad de la empresa es (pais, identificacion
+            # tributaria), y la fila de `companies` ya la tiene verificada:
+            # se fija el nombre a ESE, que es el unico que alguien
+            # comprobo. El jefe delega sobre su propia empresa; no puede
+            # bautizarla de nuevo.
+            empresa = db.query(Company).filter(
+                Company.id == sup_profile.company_id).first()
+            if empresa and (empresa.name or '').strip():
+                emp_profile.company_name = empresa.name.strip()
+            if emp_profile.company_id != sup_profile.company_id:
+                emp_profile.company_id = sup_profile.company_id
+
+            # Y queda constancia. Una aprobacion delegada concede los
+            # mismos permisos que una administrativa, asi que tiene que
+            # verse en el mismo historial: antes solo existia la fila de
+            # AuthorizationRequest, que dice que el jefe dijo si, no que
+            # la cuenta quedara acreditada.
+            db.add(AccreditationDecision(
+                perfil_tipo   = 'organizador',
+                user_id       = req.employee_user_id,
+                company_id    = emp_profile.company_id,
+                decision      = 'approved',
+                estado_previo = estado_previo or '',
+                estado_nuevo  = 'approved',
+                motivo        = ('Autorizacion del superior de la misma '
+                                 'empresa verificada'),
+                decidido_por  = f'supervisor {user.name or ""} (id {user.id})',
+                admin_user_id = None,
+            ))
 
     db.commit()
     return {'ok': True, 'action': action, 'employee': req.employee_name}
@@ -12997,34 +13278,93 @@ async def marketer_upload_cargo_doc(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Sube el documento que acredita el cargo (contrato, poder notarial, etc.)"""
+    """Sube el documento que acredita el cargo (contrato, poder notarial, etc.)
+
+    Mismos limites y mismos mensajes que en consultas: aqui no habia tope de
+    tamaño —un PDF escaneado de 40 MB entraba entero en la base de datos en
+    base64— ni comprobacion de archivo vacio, y el aviso de formato era
+    «Solo JPG, PNG o PDF», que no dice cual se mando ni por que no sirve.
+    """
     contents = await file.read()
-    if file.content_type not in ['image/jpeg', 'image/png', 'image/webp', 'application/pdf']:
-        raise HTTPException(400, 'Solo JPG, PNG o PDF')
+    TIPOS = {'image/jpeg': 'JPG', 'image/png': 'PNG',
+             'image/webp': 'WEBP', 'application/pdf': 'PDF'}
+    if file.content_type not in TIPOS:
+        raise HTTPException(400,
+            f'Ese archivo es «{file.content_type or "de tipo desconocido"}». '
+            'Adjunta el documento en PDF, JPG, PNG o WEBP.')
+    MAXIMO = 10 * 1024 * 1024
+    if len(contents) > MAXIMO:
+        raise HTTPException(400,
+            f'El documento pesa {len(contents) / 1024 / 1024:.1f} MB y el '
+            'máximo son 10 MB. Si es una foto, hazla con menos resolución; '
+            'si es un PDF escaneado, redúcelo antes de adjuntarlo.')
+    if not contents:
+        raise HTTPException(400, 'El archivo llegó vacío. Vuelve a adjuntarlo.')
     profile = db.query(MarketerProfile).filter(MarketerProfile.user_id == user.id).first()
     if not profile:
-        raise HTTPException(404, 'Perfil de marketer no encontrado')
+        raise HTTPException(404,
+            'Todavía no tienes una solicitud de cuenta publicitaria. Complétala '
+            'antes de adjuntar el documento que acredita tu cargo.')
     profile.cargo_doc_hash  = hashlib.sha256(contents).hexdigest()
     profile.cargo_doc_bytes = base64.b64encode(contents).decode()
     db.commit()
-    return {'ok': True, 'message': 'Documento recibido. Será revisado en 1-2 días hábiles.'}
+    return {'ok': True, 'tipo': TIPOS[file.content_type],
+            'bytes': len(contents),
+            'message': 'Documento recibido. Será revisado en 1-2 días hábiles.'}
 
 
-@app.get('/marketer/authorize/{token}')
+@app.get('/marketer/authorize/{token}', response_class=HTMLResponse)
 def marketer_authorization_page(token: str, db: Session = Depends(get_db)):
-    """Link que recibe el jefe en su email — muestra quién pide autorización para lanzar campañas."""
+    """La pantalla que ve el superior de un anunciante al pulsar el enlace.
+
+    EL MISMO DEFECTO QUE EN CONSULTAS, en la ruta gemela. Devolvia
+    `{"employee_name": ..., "token": "..."}` en la pantalla del telefono:
+    ni confirmacion, ni boton, y el token repetido en el cuerpo. JC recorrio
+    el camino de consultas; este es el de campañas, identico, y se arregla
+    con la misma plantilla para no dejar media correccion.
+
+    Lo que NO cambia: este enlace no autoriza nada por si solo. Autorizar
+    es un POST que exige la sesion del superior, su perfil aprobado, su
+    selfie verificada y que no sea el propio solicitante.
+    """
     req = db.query(MarketerAuthorizationRequest).filter(
-        MarketerAuthorizationRequest.token == token,
-        MarketerAuthorizationRequest.status == 'pending'
-    ).first()
+        MarketerAuthorizationRequest.token == token).first()
+
     if not req:
-        raise HTTPException(404, 'Link de autorización inválido o ya usado')
-    return {
-        'employee_name':  req.employee_name,
-        'employee_email': req.employee_email,
-        'token':          token,
-        'message':        f'{req.employee_name} solicita autorización para lanzar campañas publicitarias en Preferendum',
-    }
+        return _pagina_de_autorizacion('Este enlace no es válido',
+            '<p>No encontramos ninguna solicitud con este enlace. Puede que se '
+            'haya copiado incompleto, o que la solicitud se haya retirado.</p>'
+            '<p>Si esperabas autorizar a alguien de tu organización, pídele que '
+            'vuelva a enviarte la solicitud desde Preferendum.</p>')
+
+    if req.status != 'pending':
+        resuelto = ('autorizada' if req.status == 'approved' else 'rechazada')
+        return _pagina_de_autorizacion(f'Esta solicitud ya fue {resuelto}',
+            f'<p>La solicitud de <b>{_escape_html(req.employee_name or "")}</b> '
+            f'ya fue {resuelto}, así que este enlace ya no hace nada.</p>'
+            '<p>Cada enlace sirve una sola vez.</p>')
+
+    if _autorizacion_caducada(req):
+        return _pagina_de_autorizacion('Este enlace ha caducado',
+            f'<p>Los enlaces de autorización caducan a los '
+            f'{_DIAS_VALIDEZ_AUTORIZACION} días por seguridad, y este ya los '
+            'ha cumplido.</p>'
+            '<p>Pídele a la persona que vuelva a enviarte la solicitud desde '
+            'Preferendum y te llegará un enlace nuevo.</p>')
+
+    return _pagina_de_autorizacion(
+        'Te piden autorizar campañas en nombre de tu organización',
+        f'<p><b>{_escape_html(req.employee_name or "")}</b> solicita '
+        'autorización para lanzar campañas publicitarias en Preferendum en '
+        'nombre de tu organización.</p>'
+        f'<div class="dato">Persona: <b>{_escape_html(req.employee_name or "")}</b><br>'
+        f'Correo: <b>{_escape_html(req.employee_email or "")}</b></div>'
+        '<p>Para autorizarla tienes que entrar con <b>tu propia cuenta</b> de '
+        'Preferendum. No basta con tener este enlace: comprobamos que tu cuenta '
+        'esté acreditada y que tengas tu identidad verificada.</p>'
+        '<div class="aviso">Si no conoces a esta persona o no trabaja contigo, '
+        'no hagas nada: sin tu autorización la solicitud no avanza.</div>',
+        '<a class="btn" href="/marketer">Entrar con mi cuenta →</a>')
 
 
 @app.post('/marketer/authorize/{token}')
@@ -13036,7 +13376,16 @@ def marketer_supervisor_approve(token: str, action: str, db: Session = Depends(g
         MarketerAuthorizationRequest.status == 'pending'
     ).first()
     if not req:
-        raise HTTPException(404, 'Solicitud no encontrada')
+        raise HTTPException(404,
+            'No encontramos esta solicitud. Puede que ya se haya resuelto o '
+            'que el enlace esté incompleto.')
+    # Un enlace caducado tampoco autoriza, igual que en consultas: no
+    # caducaba nunca, y un correo reenviado seguia valiendo meses despues.
+    if _autorizacion_caducada(req):
+        raise HTTPException(403,
+            f'Este enlace de autorización caducó: valen '
+            f'{_DIAS_VALIDEZ_AUTORIZACION} días. Pídele a la persona que vuelva '
+            'a enviarte la solicitud.')
 
     sup_profile = db.query(MarketerProfile).filter(MarketerProfile.user_id == user.id).first()
     if not sup_profile or not sup_profile.is_supervisor:
