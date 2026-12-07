@@ -1,9 +1,21 @@
 import { StatusBar } from 'expo-status-bar';
-import { SafeAreaView, StyleSheet, ActivityIndicator, View, Text, AppState, Linking, NativeModules, Platform } from 'react-native';
+import { StyleSheet, ActivityIndicator, View, Text, AppState, Linking, NativeModules, Platform, BackHandler } from 'react-native';
+// PUNTO 2 — EL SOLAPAMIENTO CON LA BARRA DE ESTADO, LA CAUSA REAL.
+//
+// `SafeAreaView` de 'react-native' SOLO aplica margenes en iOS: en Android
+// es un View corriente. Por eso la cabecera del portal se dibujaba bajo el
+// reloj y la bateria por mucho CSS que se pusiera — y ademas el WebView de
+// Android no suele reportar env(safe-area-inset-*) distinto de cero, asi
+// que la correccion en CSS sola tampoco bastaba.
+//
+// `react-native-safe-area-context` si funciona en Android y YA estaba en
+// las dependencias: devuelve los insets REALES del sistema -barra de
+// estado, muesca, camara perforada y franja de gestos- y el contenedor los
+// aplica. Nada de valores fijos para un modelo concreto.
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 import { useState, useRef, useEffect } from 'react';
 import * as SecureStore from 'expo-secure-store';
-import * as Notifications from 'expo-notifications';
 import Constants from 'expo-constants';
 
 const BG      = '#0a0d14';
@@ -106,46 +118,46 @@ function resolveNativeLanguage(bridgedLang, deviceTag) {
   return GLOBAL_FALLBACK_LANGUAGE;
 }
 
-// CONSULTATION NOTIFICATIONS DESIGN — only ever called in response to the
-// web page's OWN request_push_permission message, which it only sends
-// right after the user has explicitly turned the setting on in their
-// profile. Never requested on app open, never requested proactively —
-// the OS permission prompt and the app's own consent are the same
-// moment, not two separate asks.
-async function _requestExpoPushTokenAndBridgeBack(webRef) {
-  try {
-    const { status: existing } = await Notifications.getPermissionsAsync();
-    let finalStatus = existing;
-    if (existing !== 'granted') {
-      const { status } = await Notifications.requestPermissionsAsync();
-      finalStatus = status;
-    }
-    if (finalStatus !== 'granted') return;  // user declined — email channel still works regardless
-    const projectId = Constants.expoConfig?.extra?.eas?.projectId;
-    const tokenResponse = await Notifications.getExpoPushTokenAsync(
-      projectId ? { projectId } : undefined
-    );
-    const token = tokenResponse?.data;
-    if (!token || !webRef.current) return;
-    // Platform.OS is a NATIVE value — resolved here, before building the
-    // string that gets injected INTO the WebView's own JS engine (which
-    // has no react-native module access at all).
-    const payload = JSON.stringify({ type: 'expo_push_token', token, platform: Platform.OS });
-    webRef.current.injectJavaScript(`
-      window.postMessage(${JSON.stringify(payload)}, '*');
-      true;
-    `);
-  } catch (e) {
-    // Best-effort — the email channel is the primary, always-working path;
-    // a push-token failure here must never surface as an app error.
-  }
-}
+// NOTIFICACIONES PUSH — RETIRADAS DE ANDROID A PROPOSITO.
+//
+// LA CAUSA, MEDIDA. expo-notifications arrastra Firebase Messaging en
+// Android: su manifiesto inyecta FirebaseInitProvider, un ContentProvider
+// que arranca ANTES que la aplicacion. Sin google_app_id -que solo aporta
+// un google-services.json, y no habia ninguno- Firebase no puede
+// inicializarse y el arranque muere con IllegalStateException: la version
+// 17 se cerraba nada mas abrirla.
+//
+// Comprobado sobre el propio AAB: FirebaseInitProvider y
+// FirebaseMessagingService presentes, y CERO apariciones de google_app_id,
+// gcm_defaultSenderId y google_api_key en los recursos. La version 16, que
+// funcionaba, no llevaba expo-notifications en absoluto.
+//
+// Los avisos POR CORREO no dependen de esto: los envia el servidor y
+// siguen funcionando igual.
+//
+// El codigo de push se conserva integro en la rama
+// push-notificaciones-firebase, para reimplantarlo con Firebase
+// configurado como una mejora aparte.
 
 export default function App() {
   const [ready, setReady] = useState(false);
   const [error, setError] = useState(false);
   const [nativeLang, setNativeLang] = useState(resolveNativeLanguage(null, getDeviceLanguageTag()));
   const webRef = useRef(null);
+  // PUNTO 4 — el boton y el gesto Atras CERRABAN la aplicacion.
+  //
+  // La causa: no habia ningun manejador. Sin BackHandler, Android aplica
+  // su comportamiento por omision -salir de la actividad-, aunque el
+  // WebView tenga diez pantallas de historial detras. El portal navega
+  // dentro de la misma pagina, asi que todo ese historial vive en el
+  // WebView y Android no lo sabia.
+  //
+  // Aqui se le pregunta al WebView si puede retroceder y, si puede, se
+  // retrocede y se consume el evento. Solo cuando ya no hay nada detras
+  // se deja salir, que es el comportamiento normal del sistema en la
+  // pantalla principal. No se pierde la sesion: el WebView no se recarga,
+  // solo cambia de entrada del historial.
+  const puedeRetroceder = useRef(false);
 
   useEffect(() => {
     // Pick up a language the user explicitly chose on a PRIOR WebView
@@ -173,9 +185,42 @@ export default function App() {
     return () => sub.remove();
   }, []);
 
+  // Este efecto tiene que vivir en el cuerpo del componente, nunca dentro
+  // del callback de otro efecto: llamar a useEffect desde un callback de
+  // commit lanza «Invalid hook call» y mata el proceso en el primer render.
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const atras = () => {
+      // PUNTO 5 — el portal navega DENTRO de la misma pagina. Desde que
+      // apila entradas con pushState, `canGoBack` se vuelve cierto y
+      // goBack() retrocede de seccion sin recargar: la sesion no se toca.
+      //
+      // Antes se le pregunta al portal, por si hay una pantalla modal
+      // abierta: cerrarla es lo que Atras debe hacer primero.
+      if (webRef.current) {
+        webRef.current.injectJavaScript(
+          'window.__prefyAtras && window.__prefyAtras(); true;');
+      }
+      if (puedeRetroceder.current && webRef.current) {
+        webRef.current.goBack();
+        return true;      // consumido: NO se cierra la aplicacion
+      }
+      return false;       // nada detras: comportamiento normal del sistema
+    };
+    const suscripcion = BackHandler.addEventListener('hardwareBackPress', atras);
+    return () => suscripcion.remove();
+  }, []);
+
   const strings = NATIVE_STRINGS[nativeLang] || NATIVE_STRINGS[GLOBAL_FALLBACK_LANGUAGE];
 
   return (
+    <SafeAreaProvider>
+    {/* Sin prop `edges`: los cuatro bordes son el comportamiento por
+        omision. Se omite a proposito porque node_modules tiene la 4.8.2 y
+        package.json declara la ~5.6.2 -que es la que instalara EAS-, y no
+        puedo verificar aqui si el formato de `edges` cambio entre ambas.
+        El valor por omision es identico a lo que se quiere y no depende de
+        una API que no he podido comprobar. */}
     <SafeAreaView style={styles.container}>
       <StatusBar style="light" backgroundColor={BG} />
 
@@ -209,6 +254,7 @@ export default function App() {
           return true;
         }}
         onPermissionRequest={(e) => e.nativeEvent.request.grant(e.nativeEvent.request.resources)}
+        onNavigationStateChange={(nav) => { puedeRetroceder.current = !!nav.canGoBack; }}
         onLoadEnd={() => { setReady(true); setError(false); }}
         onError={() => setError(true)}
         onHttpError={(e) => {
@@ -225,16 +271,16 @@ export default function App() {
               setNativeLang(resolveNativeLanguage(msg.lang, getDeviceLanguageTag()));
               SecureStore.setItemAsync(BRIDGED_LANG_KEY, msg.lang).catch(() => {});
             }
-            // CONSULTATION NOTIFICATIONS DESIGN — sent by voter_portal.html
-            // immediately after the user turns the setting ON in their
-            // profile (never before, never on app open).
-            if (msg && msg.type === 'request_push_permission') {
-              _requestExpoPushTokenAndBridgeBack(webRef);
-            }
+            // El portal sigue pudiendo pedir permiso de push; mientras las
+            // notificaciones nativas esten retiradas no se hace nada con
+            // ese mensaje. El portal no se rompe: su canal de avisos es el
+            // correo, que gestiona el servidor.
+            // if (msg && msg.type === 'request_push_permission') { ... }
           } catch (err) { /* not our message shape — ignore */ }
         }}
       />
     </SafeAreaView>
+    </SafeAreaProvider>
   );
 }
 

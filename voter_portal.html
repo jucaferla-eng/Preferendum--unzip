@@ -743,6 +743,17 @@ html,body{max-width:100%;overflow-x:hidden;overscroll-behavior-y:contain;}
         <div id="notify-save-msg" style="font-size:12px;margin-bottom:8px;"></div>
         <button class="btn" onclick="saveMyNotificationPrefs()" style="width:100%;">Guardar preferencia</button>
       </div>
+      <!-- ADMINISTRACION GENERAL. Oculta por omision y revelada SOLO si el
+           servidor dice que esta sesion esta autorizada (/auth/me →
+           is_admin, que consulta la misma funcion que la puerta). Un
+           ciudadano, un representante empresarial o un anunciante no la
+           ven; y si forzaran la URL en su navegador recibirian 403. -->
+      <div class="detail-card" style="margin-top:12px;display:none;border:1.5px solid #1a2f5e;" id="admin-card">
+        <div style="font-size:14px;font-weight:600;color:#060810;margin-bottom:4px;">Administración</div>
+        <div style="font-size:12px;color:#7a7570;margin-bottom:4px;">Solicitudes de cuentas empresariales y publicitarias: revisar antecedentes, aprobar, rechazar y consultar el historial de decisiones.</div>
+        <div style="font-size:12px;color:#1a2f5e;font-weight:600;margin-bottom:12px;" id="admin-pendientes">&nbsp;</div>
+        <a class="btn" href="/admin/approve" style="width:100%;box-sizing:border-box;display:block;text-align:center;text-decoration:none;">Abrir administración →</a>
+      </div>
       <div class="detail-card" style="margin-top:12px;">
         <div style="font-size:14px;font-weight:600;color:#060810;margin-bottom:4px;">Seguridad y reportes</div>
         <div style="font-size:12px;color:#7a7570;margin-bottom:12px;">Consulta nuestros estándares de seguridad infantil o reporta un problema, sin salir de la app.</div>
@@ -1732,6 +1743,41 @@ function aplicarMenuAdministracion(esAdmin) {
     const it = document.getElementById('admin-menu-items');
     if (it) it.style.display = 'none';
   }
+  // LA CABECERA NO BASTA EN EL TELEFONO. En Android e iOS la barra
+  // superior va apretada -marca, idioma, nombre y Salir- y «Administración»
+  // quedaba de ultimo, facil de no ver. Y el sitio donde una persona busca
+  // las opciones de su cuenta es su perfil, que es ademas lo que pidio JC:
+  // «accesible desde el menú de mi cuenta». Asi que la misma puerta se
+  // ofrece tambien ahi, en una tarjeta.
+  //
+  // Esto NO es la proteccion: la proteccion esta en el servidor, que exige
+  // la cuenta autorizada en cada ruta. Aqui solo se evita ofrecer una
+  // puerta que no se puede abrir.
+  const tarjeta = document.getElementById('admin-card');
+  if (tarjeta) tarjeta.style.display = esAdmin ? '' : 'none';
+  if (esAdmin) actualizarPendientesAdministracion();
+}
+
+// Cuantas solicitudes esperan. Si el servidor dice que no, la tarjeta se
+// esconde: el contador es tambien una comprobacion de que la puerta abre.
+async function actualizarPendientesAdministracion() {
+  const n = document.getElementById('admin-pendientes');
+  if (!n) return;
+  try {
+    const r = await fetch(`${API}/admin/accreditation/solicitudes?estado=pending`,
+                          {headers: {'Authorization': 'Bearer ' + token}});
+    if (!r.ok) {
+      const t = document.getElementById('admin-card');
+      if (t) t.style.display = 'none';
+      return;
+    }
+    const d = await r.json();
+    const total = (d.contadores && d.contadores.total_pendientes) || 0;
+    n.textContent = total === 0
+      ? 'No hay solicitudes pendientes.'
+      : (total === 1 ? '1 solicitud pendiente de revisión.'
+                     : total + ' solicitudes pendientes de revisión.');
+  } catch (_) { /* sin red, la tarjeta se queda sin contador */ }
 }
 
 function toggleAdminMenu() {
@@ -3152,7 +3198,25 @@ function renderDonut(opts, counts, total, colors) {
     const pct = cnt / total;
     const pctInt = Math.round(pct * 100);
     const dash = pct * circ, gap = circ - dash;
-    const dashOff = -(offset * circ - circ * 0.25);
+    // EL ARCO Y SU ETIQUETA TIENEN QUE EMPEZAR A CONTAR EN EL MISMO SITIO.
+    //
+    // EL DEFECTO, MEDIDO sobre la consulta de laboratorio con 26 votos
+    // (12 / 7 / 5 / 2). El `transform="rotate(-90)"` de abajo ya lleva el
+    // inicio del trazo de las 3 a las 12. El `+ circ * 0.25` que habia aqui
+    // lo llevaba OTRO cuarto de vuelta, de modo que los arcos arrancaban a
+    // las 9 mientras las etiquetas -que usan `(offset + pct/2) * 2PI - PI/2`,
+    // es decir, origen a las 12- seguian colocandose a partir de las 12.
+    // Resultado en pantalla: cada porcentaje caia sobre el sector de OTRA
+    // alternativa. Con esos 26 votos se veia «46 %» escrito sobre el sector
+    // azul marino, que es el 27 %; «27 %» sobre el naranja, que es el 19 %;
+    // y «19 %» y «8 %» sobre el azul claro, que es el 46 %. La leyenda, que
+    // no depende del angulo, si decia la verdad: dos lecturas distintas de
+    // la misma votacion en la misma tarjeta.
+    //
+    // Quitado el cuarto de vuelta sobrante, el sector i empieza en
+    // offset*360 grados contados desde las 12, que es exactamente donde su
+    // etiqueta espera encontrarlo.
+    const dashOff = -(offset * circ);
     const color = colors[i % colors.length];
 
     slices.push(`<circle cx="${cx}" cy="${cy}" r="${r}" fill="transparent"
@@ -4548,7 +4612,22 @@ async function verifyVoteCode(debateId) {
     }
     if (d.already_verified) {
       const score = d.legitimacy_score ?? null;
-      const scoreHtml = score !== null ? `
+      const confirmaciones = d.verifications_total || 0;
+      // SIN CONFIRMACIONES NO HAY INDICE, Y DECIR 0 % ES MENTIR.
+      //
+      // EL DEFECTO, VISTO el 3 de diciembre al verificar un voto en la
+      // consulta de laboratorio: la tarjeta mostraba «Indice de legitimidad
+      // de esta consulta — 0 %» en rojo, con la barra vacia, y debajo
+      // «0 de 0 votantes confirmaron...». El indice es ok/total y el
+      // servidor lo deja en 0.0 cuando total es 0, asi que una consulta
+      // recien cerrada en la que nadie ha pulsado todavia «Si, esta
+      // correcto» aparecia con la peor nota posible. El rojo decia
+      // «esta votacion no es fiable» cuando el dato real era «aun no hay
+      // ninguna respuesta».
+      //
+      // Un porcentaje solo significa algo con denominador. Sin
+      // confirmaciones se dice eso, y no se pinta ninguna barra.
+      const scoreHtml = (score !== null && confirmaciones > 0) ? `
         <div style="margin-top:14px;background:#fff;border-radius:10px;padding:14px;border:1.5px solid #e5e7eb;">
           <div style="font-size:12px;color:#7a7570;margin-bottom:6px;">Índice de legitimidad de esta consulta</div>
           <div style="display:flex;align-items:center;gap:10px;">
@@ -4557,8 +4636,12 @@ async function verifyVoteCode(debateId) {
             </div>
             <div style="font-size:18px;font-weight:800;color:${score>=80?'#16a34a':score>=50?'#f59e0b':'#dc2626'};">${score}%</div>
           </div>
-          <div style="font-size:11px;color:#7a7570;margin-top:5px;">${d.verifications_ok || 0} de ${d.verifications_total || 0} votantes confirmaron que su voto está bien contabilizado</div>
-        </div>` : '';
+          <div style="font-size:11px;color:#7a7570;margin-top:5px;">${d.verifications_ok || 0} de ${confirmaciones} votantes confirmaron que su voto está bien contabilizado</div>
+        </div>` : `
+        <div style="margin-top:14px;background:#fff;border-radius:10px;padding:14px;border:1.5px solid #e5e7eb;">
+          <div style="font-size:12px;color:#7a7570;margin-bottom:4px;">Índice de legitimidad de esta consulta</div>
+          <div style="font-size:12.5px;color:#374151;line-height:1.5;">Todavía no disponible: ningún votante ha confirmado ni disputado su recuento en esta consulta.</div>
+        </div>`;
       result.innerHTML = `<div style="background:#f0fdf4;border:1.5px solid #86efac;border-radius:12px;padding:16px;">
         <div style="font-size:15px;font-weight:700;color:#16a34a;margin-bottom:6px;">✅ Este voto ya fue verificado</div>
         <div style="font-size:13px;color:#374151;margin-bottom:4px;">Tu voto fue contabilizado como: <strong>${esc(d.your_vote)}</strong></div>

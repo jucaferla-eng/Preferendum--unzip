@@ -17,6 +17,13 @@ Recorridos cubiertos, incluidos los intentos de suplantación:
 import json
 import os
 import tempfile
+from datetime import datetime as _dt, timedelta as _td
+
+# Fechas relativas: un fixture con fechas fijas caduca y pone la suite
+# en rojo sin que nada se haya roto. Paso el 6 de diciembre de 2026 con
+# test_campanas_portal.
+_AYER      = (_dt.utcnow() - _td(days=1)).strftime('%Y-%m-%dT00:00:00')
+_EN_UN_MES = (_dt.utcnow() + _td(days=30)).strftime('%Y-%m-%dT23:59:59')
 import unittest
 import uuid
 
@@ -101,8 +108,8 @@ class Base(unittest.TestCase):
         return {
             'advertiser_email': email, 'advertiser_name': 'Empresa Ficticia',
             'campaign_title': _uniq('Campana'), 'budget_clp': 95000,
-            'target_country': 'CL', 'start_date': '2026-11-10T00:00:00',
-            'end_date': '2026-12-10T23:59:59',
+            'target_country': 'CL', 'start_date': _AYER,
+            'end_date': _EN_UN_MES,
             'ad_copy': 'Anuncio', 'link_url': 'https://example.invalid',
         }
 
@@ -209,13 +216,28 @@ class TestY_LasDosPuertas(Base):
 
     def test_Y1_sin_perfil_no_se_crean_consultas(self):
         """REGLA 5. Antes `if profile and …` dejaba pasar a quien no tenía
-        perfil. En producción había 2 cuentas así."""
+        perfil. En producción había 2 cuentas así.
+
+        3 DIC 2026 — esta prueba exigía la palabra literal «perfil» en el
+        mensaje. Vigilaba una REDACCIÓN, no una conducta: al reescribir el
+        aviso para que lo entienda quien lo lee («necesitas una cuenta
+        empresarial acreditada») se puso roja sin que nada se hubiera roto.
+        Ahora exige lo que importa —se deniega, y el motivo dice qué
+        falta— y añade lo que antes no comprobaba: que NO se haya creado
+        ninguna consulta.
+        """
         u = self._usuario('organizer')
+        antes = self.db.query(main.Debate).count()
         r = self.client.post('/organizer/consultations',
                              json=self._cuerpo_consulta(),
                              headers=self.auth(u.id, 'organizer'))
         self.assertEqual(r.status_code, 403, r.text[:300])
-        self.assertIn('perfil', r.text.lower())
+        motivo = r.text.lower()
+        self.assertTrue(
+            'acreditada' in motivo or 'perfil' in motivo,
+            f'el 403 no dice qué falta: {r.text[:200]}')
+        self.assertEqual(self.db.query(main.Debate).count(), antes,
+                         'se denegó pero la consulta quedó creada igual')
 
     def test_Y2_con_perfil_pendiente_no_se_crean_consultas(self):
         u = self._usuario('organizer')
@@ -245,14 +267,33 @@ class TestY_LasDosPuertas(Base):
         self.assertEqual(r.status_code, 200, r.text[:400])
 
     def test_Y5_un_ciudadano_aprobado_sigue_creando_consultas(self):
-        """Regla 7: su procedimiento no cambia."""
+        """Regla 7: su procedimiento no cambia.
+
+        3 DIC 2026 — LA PRUEBA ERA MAS FLOJA QUE SU PROPIO NOMBRE. Usaba
+        `_cuerpo_consulta()`, que lleva `creator_type='company'`, de modo
+        que lo que en realidad fijaba era que un perfil de PERSONA pudiera
+        publicar una consulta ETIQUETADA COMO DE EMPRESA. Es decir, dejaba
+        clavado el agujero: cualquier ciudadano podía firmar una consulta
+        como «Volkswagen Chile» sin acreditar nada.
+
+        Se conserva intacto lo que la prueba queria decir —un ciudadano
+        sigue pudiendo preguntar— y se le añade la mitad que faltaba: ese
+        mismo ciudadano NO puede hacerlo en nombre de una empresa.
+        """
         u = self._usuario('organizer')
         self._perfil(main.OrganizerProfile, u.id, org_type='person',
                      status='approved')
-        r = self.client.post('/organizer/consultations',
-                             json=self._cuerpo_consulta(),
-                             headers=self.auth(u.id, 'organizer'))
+        cab = self.auth(u.id, 'organizer')
+
+        ciudadana = dict(self._cuerpo_consulta(), creator_type='citizen')
+        r = self.client.post('/organizer/consultations', json=ciudadana, headers=cab)
         self.assertEqual(r.status_code, 200, r.text[:400])
+
+        empresarial = dict(self._cuerpo_consulta(), creator_type='company',
+                           inst_name='Empresa Que No Representa')
+        r = self.client.post('/organizer/consultations', json=empresarial, headers=cab)
+        self.assertEqual(r.status_code, 403, r.text[:400])
+        self.assertIn('empresa', r.text.lower())
 
     def test_Y6_las_cuentas_sin_acreditar_SIGUEN_viendo_su_informacion(self):
         """REGLA 9. La puerta es solo para CREAR. Leer y listar lo que ya
@@ -663,8 +704,8 @@ class TestW_RecorridoRealDelPortal(Base):
         campana = {
             'advertiser_email': em, 'advertiser_name': 'Marca Ficticia',
             'campaign_title': _uniq('C'), 'budget_clp': 95000,
-            'target_country': 'CL', 'start_date': '2026-11-20T00:00:00',
-            'end_date': '2026-12-20T23:59:59', 'ad_copy': 'x',
+            'target_country': 'CL', 'start_date': _AYER,
+            'end_date': _EN_UN_MES, 'ad_copy': 'x',
             'link_url': 'https://e.invalid'}
         bloqueadas = [
             ('POST', '/marketer/campaigns', campana),
@@ -737,8 +778,8 @@ class TestW_RecorridoRealDelPortal(Base):
         campana = {
             'advertiser_email': em, 'advertiser_name': 'Marca Ficticia',
             'campaign_title': _uniq('C'), 'budget_clp': 95000,
-            'target_country': 'CL', 'start_date': '2026-11-20T00:00:00',
-            'end_date': '2026-12-20T23:59:59', 'ad_copy': 'x',
+            'target_country': 'CL', 'start_date': _AYER,
+            'end_date': _EN_UN_MES, 'ad_copy': 'x',
             'link_url': 'https://e.invalid'}
         rcam = self.client.post('/marketer/campaigns', json=campana, headers=h())
         self.assertEqual(rcam.status_code, 200, rcam.text[:400])
@@ -944,8 +985,8 @@ class TestV_ClaridadDelPortal(Base):
                     'advertiser_email': em, 'advertiser_name': 'M',
                     'campaign_title': 'C', 'budget_clp': 95000,
                     'target_country': 'CL',
-                    'start_date': '2026-11-20T00:00:00',
-                    'end_date': '2026-12-20T23:59:59',
+                    'start_date': _AYER,
+                    'end_date': _EN_UN_MES,
                     'ad_copy': 'x', 'link_url': 'https://e.invalid'})):
             rr = self.client.request(met, ruta, json=cuerpo, headers=h)
             self.assertEqual(rr.status_code, 403,

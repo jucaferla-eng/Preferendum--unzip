@@ -459,6 +459,19 @@ html,body{min-height:100%;background:var(--bg);color:var(--text);font-family:'In
   </div>
 </div>
 
+<!-- ESTADO DE LA SOLICITUD EMPRESARIAL. Antes no existia: quien ya habia
+     solicitado la cuenta volvia a ver el formulario entero como si no
+     hubiera pedido nada, y luego chocaba con un 403 al publicar. -->
+<div id="estado-empresa-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.85);z-index:9000;align-items:center;justify-content:center;padding:20px;">
+  <div style="background:#111827;border:1px solid rgba(255,255,255,0.1);border-radius:24px;width:100%;max-width:440px;padding:32px 24px;">
+    <div style="font-size:40px;text-align:center;margin-bottom:10px;">🏢</div>
+    <div id="estado-empresa-titulo" style="font-family:'Playfair Display',serif;font-size:21px;font-weight:700;color:#fff;text-align:center;margin-bottom:12px;"></div>
+    <div id="estado-empresa-cuerpo" style="font-size:14px;color:#a0a8c0;line-height:1.65;margin-bottom:24px;"></div>
+    <button onclick="document.getElementById('estado-empresa-modal').style.display='none';chooseCiudadano()" style="width:100%;padding:15px;background:#6366f1;color:#fff;border:none;border-radius:12px;font-size:15px;font-weight:700;cursor:pointer;font-family:'Inter',sans-serif;">Crear una consulta ciudadana →</button>
+    <button onclick="document.getElementById('estado-empresa-modal').style.display='none'" style="width:100%;margin-top:10px;padding:10px;background:none;border:none;color:#6b7280;font-size:13px;cursor:pointer;font-family:'Inter',sans-serif;">Cerrar</button>
+  </div>
+</div>
+
 <!-- EMPRESA VERIFICATION MODAL -->
 <!-- SECTOR PÚBLICO — CONDITIONS MODAL -->
 <div id="publico-modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.92);z-index:9001;align-items:flex-start;justify-content:center;padding:20px;overflow-y:auto;">
@@ -525,9 +538,28 @@ html,body{min-height:100%;background:var(--bg);color:var(--text);font-family:'In
 
 <script>
 const API = 'https://preferendum-unzip.onrender.com';
-let token = localStorage.getItem('pref_org_token') || '';
+// LA SESION DE PREFERENDUM VALE AQUI. ANTES NO.
+//
+// EL DEFECTO, CONTADO POR JC: con la sesion abierta en Preferendum, entrar
+// en CREAR CONSULTA volvia a pedir correo y contrasena. La razon es esta
+// linea: este portal guardaba su token bajo 'pref_org_token' y el portal
+// del votante bajo 'pref_voter_token'. Dos llaves distintas en el MISMO
+// almacen del MISMO origen, de modo que una sesion perfectamente valida
+// resultaba invisible aqui.
+//
+// Ahora se mira tambien la del votante. No es una credencial nueva ni un
+// inicio de sesion automatico: es el mismo token que el servidor ya emitio
+// para esa persona, y el servidor lo vuelve a validar en cada peticion. Si
+// no vale, se cae al formulario de siempre.
+let token = localStorage.getItem('pref_org_token')
+         || localStorage.getItem('pref_voter_token')
+         || '';
 let userName = '';
 let referralCode = localStorage.getItem('pref_org_referral_code') || '';
+// Lo que el servidor dice que esta cuenta puede publicar. Se rellena en
+// showApp() y manda sobre lo que se pinta; la autorizacion efectiva la
+// sigue decidiendo el servidor al crear.
+let estadoOrg = null;
 const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 
 if (window.Prefy) Prefy.init();
@@ -550,8 +582,23 @@ document.addEventListener('DOMContentLoaded', function () {
 });
 
 // showApp() es async: el estado de acreditacion se pinta al resolverse.
-if (token) showApp();
-else if (window.Prefy) Prefy.setContext('organizer.auth.login');
+// Si hay token -propio o heredado del portal de Preferendum- se comprueba
+// contra el servidor ANTES de dar por buena la sesion. Un token caducado o
+// de otra instalacion cae al formulario, no deja la pantalla a medias.
+(async function arrancar() {
+  if (!token) {
+    if (window.Prefy) Prefy.setContext('organizer.auth.login');
+    return;
+  }
+  const est = await _estadoOrganizador();
+  if (!est) {              // token invalido o caducado
+    token = '';
+    localStorage.removeItem('pref_org_token');
+    if (window.Prefy) Prefy.setContext('organizer.auth.login');
+    return;
+  }
+  await showApp(est);
+})();
 
 function switchTab(tab) {
   document.getElementById('panel-login').style.display  = tab === 'login' ? '' : 'none';
@@ -665,48 +712,84 @@ function _mostrarEstadoAcreditacion(est) {
   const cta   = document.getElementById('nueva-consulta-cta');
   const subir = document.getElementById('acred-subir-doc');
   if (!aviso) return;
+  estadoOrg = est;
 
-  // Sin perfil: son las cuentas historicas. Conservan la lectura de sus
-  // consultas anteriores; lo que no pueden es publicar una nueva.
+  // ESTA PANTALLA CONFUNDIA DOS PERMISOS EN UNO.
+  //
+  // Antes solo miraba `can_create_consultations`, que estaba atado a tener
+  // el perfil APROBADO. Con eso, a un ciudadano -que no tiene nada que
+  // acreditar ante nadie- se le escondia el boton «+ Nueva Consulta» y se
+  // le decia que su cuenta «no tiene un perfil de organizador acreditado».
+  // Es el mismo error de fondo que habia en el servidor: tratar la
+  // representacion de una empresa y el derecho de una persona a preguntar
+  // como si fueran la misma cosa.
+  //
+  // Ahora el boton esta SIEMPRE para quien tiene sesion, y lo que se
+  // explica aparte es el estado de la cuenta EMPRESARIAL, que es lo unico
+  // que de verdad depende de una revision.
   if (!est) {
-    aviso.innerHTML = '<b>Tu cuenta no tiene un perfil de organizador acreditado.</b>'
-      + '<br>Puedes consultar tus consultas anteriores y sus resultados. Para '
-      + 'publicar una consulta nueva necesitas completar el registro con los '
-      + 'datos de quien representas.';
+    aviso.innerHTML = '<b>No pudimos leer el estado de tu cuenta.</b>'
+      + '<br>Vuelve a entrar en unos minutos. Tus consultas anteriores y sus '
+      + 'resultados siguen disponibles.';
     aviso.style.display = 'block';
     if (cta) cta.style.display = 'none';
     if (subir) subir.style.display = 'none';
     return;
   }
 
-  if (est.can_create_consultations) {
-    aviso.style.display = 'none';
-    if (cta) cta.style.display = '';
+  // El boton de crear se ofrece a cualquiera con sesion. Que se puede
+  // publicar con el -ciudadana o empresarial- se decide al elegir el tipo.
+  if (cta) cta.style.display = est.can_create_consultations ? '' : 'none';
+
+  // Cuenta todavia no empresarial: no hay nada pendiente que contar.
+  if (est.puede_solicitar_cuenta_empresarial) {
+    aviso.innerHTML = '<b>Puedes crear consultas ciudadanas ahora mismo.</b><br>'
+      + '<span style="font-size:13px;opacity:.9;">Para publicar en nombre de una '
+      + 'empresa u organismo necesitas una cuenta empresarial acreditada: '
+      + 'elige <b>Empresa</b> al crear la consulta y te pediremos los datos.</span>';
+    aviso.style.display = 'block';
     if (subir) subir.style.display = 'none';
     return;
   }
 
-  const falta = [];
-  if (!(est.verifications && est.verifications.email)) falta.push('confirmar tu correo electrónico');
-  if (est.status !== 'approved') falta.push('la acreditación de tu representación por parte de Preferendum');
+  // Cuenta empresarial ya acreditada.
+  if (est.can_create_company_consultations) {
+    aviso.innerHTML = '<b>Cuenta empresarial acreditada'
+      + (est.company_name ? ': ' + _escaparHtml(est.company_name) : '') + '.</b><br>'
+      + '<span style="font-size:13px;opacity:.9;">Puedes publicar consultas '
+      + 'ciudadanas y también en nombre de tu organización.</span>';
+    aviso.style.display = 'block';
+    if (subir) subir.style.display = 'none';
+    return;
+  }
+
+  // Cuenta empresarial solicitada: pendiente o rechazada.
   const v = est.verifications || {};
   const marca = ok => ok ? '✓' : '·';
-  aviso.innerHTML = '<b>Tu cuenta todavía no puede publicar consultas.</b><br>'
-    + 'Estado de acreditación: <b>' + _escaparHtml(est.status || 'desconocido') + '</b>'
+  const rechazada = est.estado_solicitud_empresarial === 'rejected';
+  const suspendida = est.estado_solicitud_empresarial === 'suspended';
+  const titulo = rechazada
+    ? 'Tu solicitud de cuenta empresarial fue rechazada.'
+    : (suspendida
+        ? 'La acreditación de tu cuenta empresarial está suspendida.'
+        : 'Tu cuenta empresarial está pendiente de revisión.');
+  aviso.innerHTML = '<b>' + titulo + '</b><br>'
+    + 'Estado: <b>' + _escaparHtml(est.estado_solicitud_empresarial || 'pendiente') + '</b>'
     + (est.company_name ? ' · ' + _escaparHtml(est.company_name) : '')
     + (est.cargo ? ' · ' + _escaparHtml(est.cargo) : '') + '<br>'
+    + (est.motivo_rechazo
+        ? '<span style="font-size:13px;">Motivo: ' + _escaparHtml(est.motivo_rechazo) + '</span><br>'
+        : '')
     + '<span style="font-size:12px;opacity:.85;">Verificaciones: '
     + marca(v.email) + ' correo &nbsp; ' + marca(v.phone) + ' teléfono &nbsp; '
     + marca(v.rut) + ' identificación tributaria &nbsp; ' + marca(v.domain) + ' dominio &nbsp; '
     + marca(v.web) + ' sitio web &nbsp; ' + marca(v.doc) + ' documento de cargo</span><br><br>'
-    + (falta.length ? 'Falta: ' + falta.join(' y ') + '.<br>' : '')
-    + 'Mientras tanto puedes consultar tus consultas anteriores y sus resultados. '
-    + 'Te avisaremos en cuanto quede acreditada.';
+    + '<b>Mientras tanto puedes publicar consultas ciudadanas con normalidad.</b> '
+    + 'Te avisaremos por correo en cuanto se revise la acreditación de tu organización.';
   aviso.style.display = 'block';
-  if (cta) cta.style.display = 'none';
   // El documento que acredita el cargo solo se pide a quien dice representar
   // a una organizacion, y solo mientras no este acreditado.
-  if (subir) subir.style.display = (est.org_type && est.org_type !== 'person') ? 'block' : 'none';
+  if (subir) subir.style.display = 'block';
 }
 
 async function subirDocCargo(input) {
@@ -730,13 +813,15 @@ async function subirDocCargo(input) {
   input.value = '';
 }
 
-async function showApp() {
+async function showApp(estadoYaLeido) {
   document.getElementById('auth-screen').style.display = 'none';
   document.getElementById('main-app').style.display = 'block';
   setDefaultDate();
   loadDebates();
   initConvergenceCheck();
-  _mostrarEstadoAcreditacion(await _estadoOrganizador());
+  // El arranque ya consulto el estado para validar la sesion heredada; no
+  // se vuelve a pedir.
+  _mostrarEstadoAcreditacion(estadoYaLeido || await _estadoOrganizador());
   if (window.Prefy) Prefy.setContext('organizer.home');
 }
 
@@ -808,14 +893,30 @@ function setAnonymous(isAnon) {
 function setCreatorType(type) {
   document.getElementById('c-creator-type').value = type;
   const isCitizen = type === 'citizen';
+  // ESTA FUNCION SE ROMPIA EN TODAS SUS LLAMADAS.
+  //
+  // Pintaba dos botones, 'btn-ciudadano' y 'btn-empresa', que YA NO
+  // EXISTEN en este documento: desaparecieron cuando la eleccion de tipo
+  // paso al modal «¿Quién realiza esta consulta?». getElementById devolvia
+  // null y la siguiente linea lanzaba un TypeError, de modo que todo lo
+  // que viene DESPUES nunca llegaba a ejecutarse: ni mostrar u ocultar el
+  // nombre de la institucion, ni el conmutador de anonimato, ni el
+  // desplazamiento al formulario. Al elegir «Ciudadano» quedaba a la vista
+  // el campo de empresa, y el anonimato por omision no se aplicaba.
+  //
+  // Se consultan con guarda. Si algun dia vuelven los botones, se pintan.
   const activeStyle = 'flex:1;padding:14px;border-radius:12px;border:2px solid #2d6eff;background:#eff6ff;color:#1d4ed8;font-size:14px;font-weight:700;cursor:pointer;';
   const inactiveStyle = 'flex:1;padding:14px;border-radius:12px;border:2px solid #e2e8f0;background:#f8fafc;color:#64748b;font-size:14px;font-weight:700;cursor:pointer;';
-  document.getElementById('btn-ciudadano').style.cssText = isCitizen ? activeStyle : inactiveStyle;
-  document.getElementById('btn-empresa').style.cssText = isCitizen ? inactiveStyle : activeStyle;
+  const bc = document.getElementById('btn-ciudadano');
+  const be = document.getElementById('btn-empresa');
+  if (bc) bc.style.cssText = isCitizen ? activeStyle : inactiveStyle;
+  if (be) be.style.cssText = isCitizen ? inactiveStyle : activeStyle;
   // Ciudadano → mostrar toggle anónimo, ocultar nombre empresa
   // Empresa → mostrar nombre empresa, ocultar toggle anónimo y forzar con-nombre
-  document.getElementById('field-inst-name').style.display = isCitizen ? 'none' : '';
-  document.getElementById('field-anonymous').style.display = isCitizen ? '' : 'none';
+  const fi = document.getElementById('field-inst-name');
+  const fa = document.getElementById('field-anonymous');
+  if (fi) fi.style.display = isCitizen ? 'none' : '';
+  if (fa) fa.style.display = isCitizen ? '' : 'none';
   if (!isCitizen) {
     document.getElementById('c-is-anonymous').value = 'false';
   } else {
@@ -1301,12 +1402,68 @@ function chooseCiudadano() {
   document.getElementById('create-form').scrollIntoView({behavior:'smooth'});
 }
 
-function chooseEmpresa() {
+// ELEGIR «EMPRESA» AHORA MIRA LA ACREDITACION. ANTES NO MIRABA NADA.
+//
+// Esta rama abria siempre el asistente de datos y, al terminarlo, ofrecia
+// un boton «Crear consulta →» que llevaba al formulario empresarial. El
+// servidor rechazaba la publicacion despues, con un 403 que aparecia al
+// final de todo el trabajo de redactar la consulta. Tres estados
+// distintos -no solicitada, pendiente, acreditada- se trataban igual.
+async function chooseEmpresa() {
   document.getElementById('type-select-modal').style.display = 'none';
   setPublicSectorMode(false);
+
+  // Se relee el estado: pudo cambiar mientras la pestaña estaba abierta.
+  const est = await _estadoOrganizador();
+  estadoOrg = est || estadoOrg;
+
+  if (est && est.can_create_company_consultations) {
+    abrirFormularioEmpresarial(est.company_name || '');
+    return;
+  }
+  if (est && !est.puede_solicitar_cuenta_empresarial) {
+    // Ya la pidio: se le dice en que va, no se le pide otra vez.
+    mostrarEstadoSolicitudEmpresarial(est);
+    return;
+  }
   _empresaData = { consent:false, docUrl:'', nombre:'', rut:'', telefono:'', empresa:'', bossEmail:'' };
   showEmpresaStep(1);
   document.getElementById('empresa-modal').style.display = 'flex';
+}
+
+function abrirFormularioEmpresarial(nombreEmpresa) {
+  document.getElementById('empresa-modal').style.display = 'none';
+  document.getElementById('nueva-consulta-cta').style.display = 'none';
+  document.getElementById('create-form').style.display = 'block';
+  setCreatorType('organization');
+  if (nombreEmpresa) document.getElementById('c-inst-name').value = nombreEmpresa;
+  document.getElementById('create-form').scrollIntoView({behavior:'smooth'});
+}
+
+function mostrarEstadoSolicitudEmpresarial(est) {
+  const estado = (est && est.estado_solicitud_empresarial) || 'pending';
+  const rechazada = estado === 'rejected';
+  const suspendida = estado === 'suspended';
+  const titulo = rechazada ? 'Solicitud rechazada'
+               : (suspendida ? 'Acreditación suspendida'
+                             : 'Solicitud en revisión');
+  const cuerpo = rechazada
+    ? ('Tu solicitud de cuenta empresarial fue rechazada.'
+       + (est.motivo_rechazo ? '<br><br><b>Motivo:</b> ' + _escaparHtml(est.motivo_rechazo) : '')
+       + '<br><br>Puedes volver a solicitarla aportando los antecedentes que faltan.')
+    : (suspendida
+        ? ('La acreditación de tu organización está suspendida, así que no '
+           + 'puedes publicar en su nombre.'
+           + (est.motivo_rechazo ? '<br><br><b>Motivo:</b> ' + _escaparHtml(est.motivo_rechazo) : ''))
+        : ('Preferendum está revisando la acreditación de '
+           + (est.company_name ? '<b>' + _escaparHtml(est.company_name) + '</b>' : 'tu organización')
+           + '. Te avisaremos por correo en cuanto haya una decisión.'));
+  document.getElementById('empresa-modal').style.display = 'none';
+  const m = document.getElementById('estado-empresa-modal');
+  document.getElementById('estado-empresa-titulo').textContent = titulo;
+  document.getElementById('estado-empresa-cuerpo').innerHTML = cuerpo
+    + '<br><br>Mientras tanto <b>puedes publicar consultas ciudadanas</b> con normalidad.';
+  m.style.display = 'flex';
 }
 
 function choosePublico() {
@@ -1520,19 +1677,26 @@ async function submitEmpresaVerify() {
       <div style="font-size:52px;margin-bottom:16px;">✅</div>
       <div style="font-size:21px;font-weight:800;color:#fff;margin-bottom:8px;">Solicitud enviada</div>
       <div style="font-size:14px;color:#a0a8c0;margin-bottom:28px;line-height:1.6;">
-        Tu jefe recibirá un correo en breve para autorizar tu cuenta.<br/>Mientras tanto, puedes comenzar a crear tu consulta.
+        Tu jefe recibirá un correo para autorizar tu cargo, y <b>Preferendum
+        revisará la acreditación de la empresa</b>. Te avisaremos por correo
+        en cuanto haya una decisión.<br/><br/>
+        Hasta entonces no puedes publicar en nombre de la empresa, pero
+        <b>sí puedes crear consultas ciudadanas</b>.
       </div>
-      <button onclick="continueAsEmpresa()" style="width:100%;padding:15px;background:#10b981;color:#fff;border:none;border-radius:12px;font-size:15px;font-weight:700;cursor:pointer;font-family:'Inter',sans-serif;">Crear consulta →</button>
+      <button onclick="continueAsEmpresa()" style="width:100%;padding:15px;background:#6366f1;color:#fff;border:none;border-radius:12px;font-size:15px;font-weight:700;cursor:pointer;font-family:'Inter',sans-serif;">Crear una consulta ciudadana →</button>
     </div>`;
+  // El aviso de la cabecera tiene que reflejar ya el estado nuevo.
+  _estadoOrganizador().then(_mostrarEstadoAcreditacion);
 }
 
+// ESTE BOTON LLEVABA AL FORMULARIO EMPRESARIAL RECIEN ENVIADA LA SOLICITUD.
+// Es decir, invitaba a redactar entera una consulta que el servidor iba a
+// rechazar con un 403, porque la acreditacion acababa de empezar a
+// revisarse. Ahora lleva a la consulta CIUDADANA, que esa persona si puede
+// publicar hoy mismo.
 function continueAsEmpresa() {
   document.getElementById('empresa-modal').style.display = 'none';
-  document.getElementById('nueva-consulta-cta').style.display = 'none';
-  document.getElementById('create-form').style.display = 'block';
-  setCreatorType('organization');
-  if (_empresaData.empresa) document.getElementById('c-inst-name').value = _empresaData.empresa;
-  document.getElementById('create-form').scrollIntoView({behavior:'smooth'});
+  chooseCiudadano();
 }
 
 // ── RESULTS ──────────────────────────────────────────────────

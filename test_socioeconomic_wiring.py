@@ -1004,9 +1004,21 @@ class TestChange002NotWeakened(Base):
         # "HEAD", which would silently start pointing at this remediation's
         # own commit (and always trivially pass) the moment it lands.
         _PRE_REMEDIATION_SHA = 'ac4201855e18077c6f0804f127bee3d742b0c34c'
-        old_src = subprocess.run(
+        # Si el commit base no esta disponible -un clon superficial, por
+        # ejemplo- hay que DECIRLO, no seguir con un texto vacio. Antes no se
+        # miraba el codigo de salida: en GitHub Actions, donde actions/checkout
+        # clona a profundidad 1, `git show` fallaba, la base quedaba vacia y
+        # TODOS los simbolos parecian nuevos. La integracion continua llevaba
+        # semanas en rojo por esto, no por el codigo.
+        _ref = subprocess.run(
             ['git', 'show', f'{_PRE_REMEDIATION_SHA}:eligibility.py'],
-            cwd=parent, capture_output=True, text=True).stdout
+            cwd=parent, capture_output=True, text=True)
+        if _ref.returncode != 0 or not _ref.stdout.strip():
+            raise unittest.SkipTest(
+                f'no se puede leer eligibility.py en {_PRE_REMEDIATION_SHA[:8]} '
+                '(historial incompleto): sin base de comparacion esta prueba no '
+                'puede decir nada, y dar por nuevo todo el archivo seria peor')
+        old_src = _ref.stdout
         new_src = (parent / 'eligibility.py').read_text(encoding='utf-8')
 
         def top_level_blocks(src):

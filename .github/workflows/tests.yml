@@ -15,6 +15,13 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Historial completo. Varias pruebas comparan contra un commit base
+          # con `git show <sha>:archivo`; con el clon superficial por defecto
+          # ese commit no existe en el runner, la comparacion sale vacia y
+          # TODO parece nuevo. Era la causa de que la integracion continua
+          # llevara semanas en rojo.
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -42,7 +49,14 @@ jobs:
                    test_global_occupation_resolution test_i18n_hardening \
                    test_i18n_remediation test_jc_demo_account \
                    test_production_readiness_fixes test_integration_http \
-                   test_e2e_commercial; do
+                   test_e2e_commercial test_recorrido_completo \
+                   test_estado_publicacion_consulta test_canal_laboratorio \
+                   test_crear_consulta_ciudadana test_administracion_general \
+                   test_acreditacion_empresarial test_representacion_empresarial \
+                   test_campanas_portal test_cuenta_de_prueba \
+                   test_voto_verificacion_facial test_experiencia_movil \
+                   test_portales_y_verificacion test_flujos_completos \
+                   test_prefy_s3_video; do
             echo "::group::$t"
             if python -m unittest "$t"; then echo "$t OK"; else echo "$t FALLÓ"; fallos=1; fi
             echo "::endgroup::"
@@ -54,6 +68,13 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Historial completo. Varias pruebas comparan contra un commit base
+          # con `git show <sha>:archivo`; con el clon superficial por defecto
+          # ese commit no existe en el runner, la comparacion sale vacia y
+          # TODO parece nuevo. Era la causa de que la integracion continua
+          # llevara semanas en rojo.
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
@@ -63,7 +84,13 @@ jobs:
           for f in test_prefy.mjs test_prefy_motion.mjs test_prefy_voice.mjs \
                    test_prefy_portal_wiring.mjs test_lang_resolver.mjs \
                    test_app_native_i18n.mjs test_cross_system_language_consistency.mjs \
-                   test_voter_portal_i18n.mjs test_prefy_complete_coverage.mjs; do
+                   test_voter_portal_i18n.mjs test_prefy_complete_coverage.mjs \
+                   test_historial_navegacion.mjs test_prefy_voice_browser.mjs \
+                   test_grafico_resultados.mjs test_portal_crear_consulta.mjs; do
+            # test_prefy_real_page.mjs queda FUERA a proposito: necesita un
+            # servidor vivo en 127.0.0.1:8000 para leer los bytes reales de
+            # /voter, y aqui no lo hay. Se ejecuta en local contra el
+            # laboratorio.
             [ -f "$f" ] || continue
             echo "::group::$f"
             if node "$f"; then echo "$f OK"; else echo "$f FALLÓ"; fallos=1; fi
@@ -71,11 +98,41 @@ jobs:
           done
           exit $fallos
 
+  # Puerta propia, no dentro del bucle de arriba: ahí un archivo ausente se
+  # salta en silencio, y esta comprobación no puede poder desaparecer sin que
+  # falle. Un useEffect anidado dentro del callback de otro efecto cerró la
+  # aplicación al abrirla en Android (vc17 y vc18, publicadas) y viajaba
+  # también en el build 92 de iOS enviado a Apple.
+  hooks_react:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Historial completo. Varias pruebas comparan contra un commit base
+          # con `git show <sha>:archivo`; con el clon superficial por defecto
+          # ese commit no existe en el runner, la comparacion sale vacia y
+          # TODO parece nuevo. Era la causa de que la integracion continua
+          # llevara semanas en rojo.
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Los hooks de React se llaman en el cuerpo de su componente
+        run: node test_hooks_app.mjs
+
   auditoria:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Historial completo. Varias pruebas comparan contra un commit base
+          # con `git show <sha>:archivo`; con el clon superficial por defecto
+          # ese commit no existe en el runner, la comparacion sale vacia y
+          # TODO parece nuevo. Era la causa de que la integracion continua
+          # llevara semanas en rojo.
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with: {python-version: '3.11'}
       - name: Inventario de rutas, pruebas y trabajo pendiente

@@ -29,6 +29,19 @@ import requests as _requests
 BACKEND_URL  = os.getenv('BACKEND_URL', 'https://preferendum-unzip-d2zd.onrender.com')
 ADMIN_SECRET = os.getenv('ADMIN_SECRET')
 
+# EL SECRETO VIAJA EN CABECERA, NO EN LA DIRECCION.
+#
+# Estas tres llamadas mandaban ADMIN_SECRET como `params={"secret": ...}`,
+# es decir, en la URL. Van al propio despliegue, asi que la credencial
+# acababa escrita en el registro de acceso de Render en cada ejecucion del
+# planificador —varias veces al dia, indefinidamente—. Era la unica fuente
+# RECURRENTE de exposicion del secreto que hemos encontrado.
+#
+# Desde el 6 de diciembre el servidor acepta el mismo secreto en la
+# cabecera X-Admin-Secret para todas las rutas /admin/*, de modo que esto
+# es un cambio de sitio, no de mecanismo: misma credencial, misma
+# autorizacion, sin dejar rastro en ninguna direccion.
+
 def get_api_key():
     """Lee la key en tiempo de ejecución — env var o secret file."""
     key = os.getenv('ANTHROPIC_API_KEY', '').strip()
@@ -330,7 +343,7 @@ def execute_tool(tool_name: str, tool_input: dict) -> str:
         try:
             resp = _requests.post(
                 f'{BACKEND_URL}/admin/organizer/{user_id}/status',
-                params={"secret": ADMIN_SECRET},
+                headers={"X-Admin-Secret": ADMIN_SECRET},
                 json={"status": action, "reason": reason},
                 timeout=10
             )
@@ -342,7 +355,7 @@ def execute_tool(tool_name: str, tool_input: dict) -> str:
         try:
             resp = _requests.post(
                 f'{BACKEND_URL}/admin/run-market-agent/daily',
-                params={"secret": ADMIN_SECRET},
+                headers={"X-Admin-Secret": ADMIN_SECRET},
                 timeout=30
             )
             return json.dumps(resp.json() if resp.ok else {"error": f"Status {resp.status_code}"})
@@ -353,7 +366,7 @@ def execute_tool(tool_name: str, tool_input: dict) -> str:
         try:
             resp = _requests.get(
                 f'{BACKEND_URL}/admin/pending-reviews',
-                params={"secret": ADMIN_SECRET},
+                headers={"X-Admin-Secret": ADMIN_SECRET},
                 timeout=10
             )
             return json.dumps(resp.json() if resp.ok else {"organizers": [], "consultations": []})
@@ -2149,7 +2162,8 @@ def run_campaign_rescue_debates(max_campaigns: int = 5) -> dict:
     try:
         r = _requests.get(
             f'{BACKEND_URL}/admin/stalled-campaigns',
-            params={'secret': ADMIN_SECRET, 'days': 20},
+            headers={'X-Admin-Secret': ADMIN_SECRET},
+            params={'days': 20},
             timeout=30,
         )
         r.raise_for_status()
@@ -2247,7 +2261,8 @@ def run_campaign_rescue_debates(max_campaigns: int = 5) -> dict:
                         existing_pins.append(str(new_debate_id))
                         pin_resp = _requests.patch(
                             f'{BACKEND_URL}/admin/campaigns/{campaign["id"]}/creative',
-                            params={'secret': ADMIN_SECRET, 'target_debate_ids': ','.join(existing_pins)},
+                            headers={'X-Admin-Secret': ADMIN_SECRET},
+                            params={'target_debate_ids': ','.join(existing_pins)},
                             timeout=15,
                         )
                         if not pin_resp.ok:

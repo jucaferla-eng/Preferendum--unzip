@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import multiprocessing as mp
+from datetime import datetime, timedelta
 import threading
 import unittest
 import uuid
@@ -43,6 +44,45 @@ if _ES_PG:
     import bcrypt
     from fastapi.testclient import TestClient
     import main
+
+
+
+def _token_facial(user_id: int, debate_id: int) -> str:
+    """Emite un token de verificacion facial valido para esta prueba.
+
+    POR QUE HACE FALTA. El 1 de noviembre de 2026 la verificacion facial paso
+    a ser OBLIGATORIA para votar: el bloque de voto exige un token de un solo
+    uso, atado a usuario y consulta, respaldado por una fila OTPCode que se
+    consume al votar. Esta suite es anterior y emitia votos sin el, asi que
+    desde entonces recibia 403 — pero nadie lo vio, porque se omite entera sin
+    PostgreSQL y la integracion continua no tiene uno.
+
+    QUE NO HACE. No debilita nada ni abre atajos en el producto: el endpoint
+    sigue exigiendo exactamente lo mismo. Lo que hace es DAR a la prueba la
+    credencial que un votante real obtiene de /debates/{id}/face-token, para
+    poder seguir midiendo lo que esta suite mide: que bajo concurrencia solo
+    entre un voto por persona. La comprobacion de que sin token se rechaza
+    vive en test_voto_verificacion_facial y en test_recorrido_completo.
+    """
+    import jwt as _jwt
+    jti = uuid.uuid4().hex
+    s = main.SessionLocal()
+    try:
+        s.add(main.OTPCode(user_id=user_id, channel='face_vote', code=jti,
+                           used=False,
+                           expires_at=datetime.utcnow() + timedelta(minutes=10)))
+        s.commit()
+    finally:
+        s.close()
+    return _jwt.encode({'type': 'face_vote', 'sub': user_id,
+                        'debate_id': debate_id, 'jti': jti,
+                        'exp': datetime.utcnow() + timedelta(minutes=10)},
+                       main.SECRET, algorithm='HS256')
+
+
+def _id_de(token: str) -> int:
+    import jwt as _jwt
+    return int(_jwt.decode(token, main.SECRET, algorithms=['HS256'])['sub'])
 
 
 def _ip():
@@ -208,7 +248,8 @@ class TestVotoConcurrente(unittest.TestCase):
             cabeceras['Authorization'] = f'Bearer {token}'
             barrera.wait()
             r = cliente.post(f'/debates/{debate_id}/vote',
-                             json={'option_index': opcion},
+                             json={'option_index': opcion,
+                                   'face_token': _token_facial(_id_de(token), debate_id)},
                              headers=cabeceras)
             # Texto COMPLETO: truncarlo rompía el json.loads de D2, y un
             # cuerpo cortado haría ilegible cualquier diagnóstico.
@@ -337,11 +378,15 @@ class TestVotoConcurrente(unittest.TestCase):
         u = self._votante()
         cab = _ip(); cab['Authorization'] = f'Bearer {main.make_token(u.id, "voter")}'
         cliente = TestClient(main.app)
-        r1 = cliente.post(f'/debates/{d.id}/vote', json={'option_index': 0}, headers=cab)
+        r1 = cliente.post(f'/debates/{d.id}/vote',
+                          json={'option_index': 0,
+                                'face_token': _token_facial(u.id, d.id)}, headers=cab)
         self.assertEqual(r1.status_code, 200, r1.text[:300])
         for _ in range(3):
             cab2 = _ip(); cab2['Authorization'] = cab['Authorization']
-            r2 = cliente.post(f'/debates/{d.id}/vote', json={'option_index': 1},
+            r2 = cliente.post(f'/debates/{d.id}/vote',
+                              json={'option_index': 1,
+                                    'face_token': _token_facial(u.id, d.id)},
                               headers=cab2)
             self.assertEqual(r2.status_code, 409, r2.text[:300])
         est = self._estado(d)
@@ -405,9 +450,16 @@ class TestVotoConcurrente(unittest.TestCase):
 
         cab = _ip(); cab['Authorization'] = f'Bearer {main.make_token(u.id, "voter")}'
         cliente = TestClient(main.app)
+        # Los dos tokens faciales se emiten ANTES de sabotear el commit: su
+        # emision necesita confirmar en base, y esta prueba hace fallar el
+        # primer commit a proposito. Emitirlos dentro de esa ventana romperia
+        # el utillaje, no el producto.
+        facial_1 = _token_facial(u.id, d.id)
+        facial_2 = _token_facial(u.id, d.id)
         _orm.Session.commit = _commit_que_falla
         try:
-            r = cliente.post(f'/debates/{d.id}/vote', json={'option_index': 0},
+            r = cliente.post(f'/debates/{d.id}/vote',
+                             json={'option_index': 0, 'face_token': facial_1},
                              headers=cab, )
         finally:
             _orm.Session.commit = commit_real
@@ -423,7 +475,8 @@ class TestVotoConcurrente(unittest.TestCase):
 
         # y la persona puede votar ahora
         cab2 = _ip(); cab2['Authorization'] = cab['Authorization']
-        r2 = cliente.post(f'/debates/{d.id}/vote', json={'option_index': 0},
+        r2 = cliente.post(f'/debates/{d.id}/vote',
+                          json={'option_index': 0, 'face_token': facial_2},
                           headers=cab2)
         self.assertEqual(r2.status_code, 200,
                          f'un fallo del sistema consumió el derecho a voto: '

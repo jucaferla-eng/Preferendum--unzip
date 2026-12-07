@@ -187,9 +187,32 @@ class TestBotonAtras(Base):
         self.assertIn('nav.canGoBack', APP)
 
     def test_se_desengancha_al_desmontar(self):
-        """Un manejador que se acumula produce comportamientos duplicados."""
+        """Un manejador que se acumula produce comportamientos duplicados.
+
+        Antes esta prueba exigia el texto literal `sub.remove()`. El 26 de
+        noviembre la variable se renombro a `suscripcion` -al desanidar el
+        efecto habia que evitar que tapara a la `sub` del efecto de
+        AppState- y la prueba empezo a fallar aunque la conducta vigilada
+        seguia intacta: vigilaba un NOMBRE, no una CONDUCTA.
+
+        Ahora se exige lo que de verdad importa: que el efecto devuelva una
+        funcion de limpieza que llame a .remove() sobre lo que haya
+        devuelto addEventListener, se llame como se llame.
+        """
         i = APP.index("addEventListener('hardwareBackPress'")
-        self.assertIn('sub.remove()', APP[i:i + 300])
+        bloque = APP[i:i + 400]
+        m = re.search(r'return\s*\(\s*\)\s*=>\s*([A-Za-z_$][\w$]*)\.remove\(\)', bloque)
+        self.assertIsNotNone(
+            m, 'el efecto del boton Atras debe devolver una limpieza que '
+               'llame a .remove() sobre su suscripcion')
+        variable = m.group(1)
+        asignacion = re.search(
+            r'(?:const|let|var)\s+' + re.escape(variable) +
+            r'\s*=\s*BackHandler\.addEventListener', APP[max(0, i - 200):i + 400])
+        self.assertIsNotNone(
+            asignacion,
+            f'la limpieza llama a {variable}.remove(), pero {variable} no es '
+            'lo que devolvio BackHandler.addEventListener')
 
     def test_solo_en_android(self):
         i = APP.index("addEventListener('hardwareBackPress'")
@@ -465,8 +488,13 @@ class TestSafeAreaNativa(Base):
         self.assertIn('SafeAreaProvider', APP)
 
     def test_cubre_los_cuatro_bordes(self):
+        """Los cuatro bordes son el comportamiento por omision, asi que se
+        omite `edges`: node_modules tiene la 4.8.2 y package.json declara la
+        ~5.6.2, y no se puede verificar aqui si ese formato cambio."""
         i = APP.index('<SafeAreaView')
-        self.assertIn("edges={['top', 'bottom', 'left', 'right']}", APP[i:i + 200])
+        self.assertNotIn('edges={', APP[i:i + 200],
+                         'depender de una API no verificada')
+        self.assertIn('styles.container', APP[i:i + 200])
 
     def test_la_dependencia_existe(self):
         import json as _j

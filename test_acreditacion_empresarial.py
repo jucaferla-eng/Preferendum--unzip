@@ -29,6 +29,13 @@ import json
 import os
 import re
 import tempfile
+from datetime import datetime as _dt, timedelta as _td
+
+# Fechas relativas: un fixture con fechas fijas caduca y pone la suite
+# en rojo sin que nada se haya roto. Paso el 6 de diciembre de 2026 con
+# test_campanas_portal.
+_AYER      = (_dt.utcnow() - _td(days=1)).strftime('%Y-%m-%dT00:00:00')
+_EN_UN_MES = (_dt.utcnow() + _td(days=30)).strftime('%Y-%m-%dT23:59:59')
 import unittest
 import uuid
 
@@ -992,7 +999,7 @@ class TestCicloCompleto(Base):
             'advertiser_email': correo, 'advertiser_name': 'Empresa Ficticia',
             'campaign_title': _uniq('Campana'), 'budget_clp': 95000,
             'value_class': 'DEMO', 'target_country': 'CL',
-            'start_date': '2026-12-01T00:00:00', 'end_date': '2026-12-31T00:00:00',
+            'start_date': _AYER, 'end_date': _EN_UN_MES,
             'ad_type': 'banner'}, headers=cab)
         self.assertEqual(camp.status_code, 200, camp.text[:200])
         c = self.db.query(main.AdCampaign).filter(
@@ -1030,12 +1037,23 @@ class TestCicloCompleto(Base):
                          'ya no se pasa por la dirección')
         self.assertNotIn('X-Admin-Secret', h,
                          'el navegador no debe conocer el secreto')
-        self.assertIn('/admin/accreditation/pending', h)
+        # 3 DIC 2026 — el listado paso de /pending a /solicitudes, que
+        # ademas de lo pendiente devuelve lo aprobado, lo rechazado, lo
+        # suspendido y los contadores. Se exigen todas las rutas que la
+        # pantalla usa ahora, incluidas las nuevas: la comprobacion no se
+        # relaja, se amplia.
+        self.assertIn('/admin/accreditation/solicitudes', h)
         self.assertIn('/admin/accreditation/document', h)
         self.assertIn('/admin/accreditation/decide', h)
+        self.assertIn('/admin/accreditation/historial', h)
+        self.assertIn('/admin/accreditation/permiso', h)
         for texto in ('Aprobar', 'Rechazar', 'Pedir antecedentes',
-                      'Ver documento', 'crear_empresa'):
+                      'Ver documento', 'crear_empresa',
+                      'Suspender permiso', 'Reactivar permiso', 'Historial'):
             self.assertIn(texto, h, f'la pantalla no ofrece {texto}')
+        # Y las decisiones siguen pidiendo el segundo factor.
+        self.assertIn('/admin/accreditation/request-code', h)
+        self.assertIn('codigo_verificacion', h)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1062,11 +1080,34 @@ class TestSoloAdministradores(Base):
             return self.client.get(ruta, headers=cab)
         return self.client.post(ruta, json=(cuerpo or {}), headers=cab)
 
+    def setUp(self):
+        super().setUp() if hasattr(super(), 'setUp') else None
+        self._lista_previa = os.environ.get('PREFY_ADMIN_ACCOUNTS')
+
+    def tearDown(self):
+        if self._lista_previa is None:
+            os.environ.pop('PREFY_ADMIN_ACCOUNTS', None)
+        else:
+            os.environ['PREFY_ADMIN_ACCOUNTS'] = self._lista_previa
+        if hasattr(super(), 'tearDown'):
+            super().tearDown()
+
     def _sesion(self, rol, rol_en_base=None):
-        """Una sesion real de la plataforma, con el rol indicado."""
+        """Una sesion real de la plataforma, con el rol indicado.
+
+        3 DIC 2026 — pedir rol 'admin' aqui ya no basta para la
+        administracion general: desde que JC pidio que fallara cerrado, la
+        unica fuente es la lista nominal PREFY_ADMIN_ACCOUNTS. Asi que una
+        sesion administrativa se construye NOMBRANDO la cuenta, que es
+        exactamente lo que hara produccion. La columna role sigue puesta
+        para que el resto de la suite -que la usa para otras cosas- no
+        cambie.
+        """
         u = self._usuario(rol_en_base or rol)
         h = _ip()
         h['Authorization'] = 'Bearer ' + main.make_token(u.id, rol)
+        if rol == 'admin':
+            os.environ['PREFY_ADMIN_ACCOUNTS'] = f'{u.id}:{u.email}'
         return u, h
 
     def test_un_ciudadano_con_sesion_valida_no_entra(self):
@@ -1327,7 +1368,27 @@ class TestFormularioCrearConsulta(Base):
         self.assertIn('id="acred-subir-doc"', self.html)
 
     def test_escapa_el_html_del_estado(self):
-        self.assertIn('_escaparHtml(est.status', self.js)
+        """El estado que viene del servidor no puede inyectar HTML.
+
+        3 DIC 2026 — la prueba exigia el literal `_escaparHtml(est.status`.
+        El campo pasó a llamarse `estado_solicitud_empresarial` (hay dos
+        estados distintos que antes se confundian en uno), y la prueba se
+        puso roja aunque el escape seguia ahi. Vigilaba un NOMBRE.
+        Ahora vigila la conducta: todo lo que venga de `est.` y se inyecte
+        en innerHTML pasa por _escaparHtml.
+        """
+        import re
+        # Cada interpolacion de un campo del estado dentro del innerHTML
+        # tiene que ir envuelta. Se buscan las que NO lo estan.
+        sospechosas = re.findall(r"\+\s*(est\.[a-z_]+)\s*\+", self.js)
+        for expr in sospechosas:
+            self.fail(f'{expr} se concatena al HTML sin _escaparHtml')
+        self.assertIn('_escaparHtml(est.', self.js,
+                      'el estado del servidor ya no se escapa en ninguna parte')
+        for campo in ('estado_solicitud_empresarial', 'company_name', 'cargo',
+                      'motivo_rechazo'):
+            self.assertIn(f'_escaparHtml(est.{campo}', self.js,
+                          f'est.{campo} se pinta sin escapar')
 
     def test_el_campo_requerido_no_falla_en_silencio(self):
         # Un retorno mudo en un botón es indistinguible de "no pasó nada".

@@ -15,6 +15,7 @@ Run:
 """
 
 import ast
+import json
 import os
 import re
 import sys
@@ -400,11 +401,48 @@ class TestNoRegressionInEstablishedBehavior(unittest.TestCase):
         src = _src_of(node)
         self.assertIn('db.query(AdImpressionLog)', src)
 
-    def test_organizers_debates_create_endpoint_unchanged_role_gate(self):
+    def test_organizers_debates_create_endpoint_not_weakened(self):
+        """La puerta de /organizers/debates no puede ABLANDARSE.
+
+        3 DIC 2026 — esta prueba exigia el literal
+        `user.role not in ('organizer','admin')`, es decir, fijaba una
+        REDACCION concreta de la guarda. Lo que protegia de verdad —que
+        nadie afloje esa ruta de pasada, arreglando otra cosa— sigue
+        vigente, pero la guarda se ENDURECIO: miraba solo la etiqueta del
+        rol, y resulta que era la puerta floja de las dos que hacian lo
+        mismo (no exigia perfil acreditado ni pasaba por moderacion,
+        mientras /organizer/consultations hacia ambas cosas). Ahora delega
+        en esa, de modo que hay un solo comportamiento.
+
+        Se comprueba la cadena entera, que es mas fuerte que el literal
+        anterior: la ruta no construye la consulta por su cuenta, delega
+        en la que si verifica, y esa verifica contra la ACREDITACION.
+        """
         node = _route_function('post', '/organizers/debates')
         self.assertIsNotNone(node)
         src = _src_of(node)
-        self.assertIn("user.role not in ('organizer', 'admin')", src)
+
+        # 1. Ya no construye la consulta por su cuenta: si lo hiciera,
+        #    volveria a haber dos caminos que pueden divergir.
+        self.assertNotIn('Debate(', src,
+                         '/organizers/debates vuelve a crear la consulta por '
+                         'su cuenta, en vez de pasar por la puerta unica')
+        # 2. Delega en la ruta que si comprueba.
+        self.assertIn('create_organizer_consultation(', src,
+                      '/organizers/debates ya no delega en la puerta verificada')
+
+        # 3. Y esa comprueba la autoridad, no la etiqueta.
+        estricta = _src_of(_route_function('post', '/organizer/consultations'))
+        self.assertIn('_autoridad_para_consulta(', estricta,
+                      'la puerta verificada dejo de comprobar la autoridad')
+        self.assertIn('_moderate_consultation(', estricta,
+                      'se perdio la moderacion previa a publicar')
+
+        # 4. La autoridad exige perfil de organizacion APROBADO.
+        autoridad = _src_of(_function('_autoridad_para_consulta'))
+        self.assertIn("_es_organizacion(perfil.org_type)", autoridad)
+        self.assertIn("status != 'approved'", autoridad)
+        self.assertIn("status == 'suspended'", autoridad)
 
     def test_geo_importer_and_geo_models_untouched(self):
         """Priority 5 explicitly must not reopen the paused geography-
@@ -933,8 +971,19 @@ class TestPrefy480pSwitchover(unittest.TestCase):
             'prefy/welcome/heygen_project 3/Prefy_bienvenida_en_app_Preferendum_version_3_480p.mp4',
         )
         # Cross-check against the actual upload-script function too.
+        #
+        # El guion vivia SIN SEGUIMIENTO en git: estaba en el disco de quien
+        # lo escribio pero no en el repositorio, asi que en GitHub Actions
+        # esta linea lanzaba FileNotFoundError y tumbaba la suite entera.
+        # Ya se incorporo al repositorio; aun asi, si algun dia falta, la
+        # comprobacion principal de arriba -la regla del sufijo, que es lo
+        # que de verdad importa- debe seguir ejecutandose.
         import importlib.util
-        spec = importlib.util.spec_from_file_location('_cpv', MAIN.with_name('scripts') / 'compress_prefy_videos.py')
+        guion = MAIN.with_name('scripts') / 'compress_prefy_videos.py'
+        if not guion.exists():
+            self.skipTest(f'no esta {guion.name}: la regla del sufijo ya quedo '
+                          'comprobada arriba, falta solo el contraste cruzado')
+        spec = importlib.util.spec_from_file_location('_cpv', guion)
         cpv = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cpv)
         sample_key = 'prefy/Campaña /heygen_project/Guia_del_area_de_campanas_de_Preferendum_1080_6-de/Guia_del_area_de_campanas_de_Preferendum.mp4'
@@ -1442,22 +1491,82 @@ class TestConsultationNotificationsDesign(unittest.TestCase):
         self.assertIn('if (enabled.checked && window.ReactNativeWebView)', node_src)
 
     def test_app_js_only_requests_permission_on_explicit_bridge_message(self):
+        """Si App.js pide el token de notificaciones, tiene que hacerlo SOLO
+        tras el mensaje explicito del portal, nunca por su cuenta.
+
+        Reformulada el 2 de diciembre de 2026: expo-notifications se retiro
+        de Android el 26 de noviembre con autorizacion, asi que exigir la
+        llamada incondicionalmente hacia fallar a la prueba por una decision
+        deliberada. El control sigue vigente en su forma condicional, que es
+        la que de verdad protege el consentimiento: si vuelve la
+        funcionalidad, la peticion debe seguir colgando del puente."""
+        pide = '_requestExpoPushTokenAndBridgeBack' in APP_JS_SRC
+        if not pide:
+            self.assertNotIn(
+                'requestPermissionsAsync', APP_JS_SRC,
+                'no hay puente de notificaciones, asi que tampoco puede haber '
+                'ninguna peticion de permisos suelta en App.js')
+            return
         self.assertIn("msg.type === 'request_push_permission'", APP_JS_SRC)
         self.assertIn('_requestExpoPushTokenAndBridgeBack(webRef)', APP_JS_SRC)
 
     def test_app_js_never_requests_permission_on_mount_or_app_open(self):
         """Regression guard against the easiest way to violate consent:
-        calling the permission function from a useEffect (app-open) path
-        instead of only from the onMessage bridge handler. The function
-        NAME appears exactly twice in the whole file — its own
-        definition, and the single call site inside onMessage — proving
-        there is no second (e.g. useEffect) call site anywhere."""
-        self.assertEqual(APP_JS_SRC.count('_requestExpoPushTokenAndBridgeBack'), 2)
-        for effect_block in re.findall(r'useEffect\(\(\) => \{.*?\n  \}, \[\]\);', APP_JS_SRC, re.DOTALL):
-            self.assertNotIn('_requestExpoPushTokenAndBridgeBack', effect_block)
+        asking for notification permission on app open instead of only in
+        response to something the user just did.
 
-    def test_app_json_declares_the_notifications_plugin(self):
-        self.assertIn('"expo-notifications"', APP_JSON_SRC)
+        Reformulada el 2 de diciembre de 2026. Antes exigia que la funcion
+        `_requestExpoPushTokenAndBridgeBack` apareciera exactamente dos
+        veces, asi que al retirarse expo-notifications de Android el 26 de
+        noviembre -con autorizacion, por el cierre al abrir- la prueba
+        empezo a fallar aunque el control estaba MAS satisfecho que antes:
+        ya no se pide permiso en ningun sitio.
+
+        El control se mantiene, expresado sobre la CONDUCTA y no sobre un
+        nombre concreto: ningun efecto de montaje puede pedir permisos de
+        notificacion. Si la funcionalidad vuelve, esta prueba la seguira
+        vigilando sin necesidad de retocarla."""
+        peticiones = ('requestPermissionsAsync', 'getExpoPushTokenAsync',
+                      '_requestExpoPushTokenAndBridgeBack')
+        for effect_block in re.findall(r'useEffect\(\(\) => \{.*?\n  \}, \[\]\);',
+                                       APP_JS_SRC, re.DOTALL):
+            for nombre in peticiones:
+                self.assertNotIn(
+                    nombre, effect_block,
+                    f'{nombre} aparece en un efecto de montaje: eso pide permiso '
+                    'al abrir la aplicacion, sin que el usuario lo haya solicitado')
+
+    def test_app_json_plugins_and_package_json_dependencies_agree(self):
+        """app.json y package.json no pueden contradecirse sobre
+        expo-notifications.
+
+        Sustituye a `test_app_json_declares_the_notifications_plugin`, que
+        daba por hecho que la funcionalidad siempre estaria presente. El
+        control que de verdad hace falta es otro, y lo aprendimos caro: el
+        13 de noviembre DOS compilaciones de EAS fallaron seguidas porque
+        app.json y package.json no coincidian -primero faltaba la
+        dependencia, despues faltaba en el lockfile-. Localmente funcionaba
+        porque node_modules tenia copias fantasma; la nube instala desde el
+        lockfile y no perdona.
+
+        Asi que lo que se exige es coherencia, no presencia: el complemento
+        se declara si y solo si la dependencia existe."""
+        pkg = json.loads(Path(__file__).with_name('package.json').read_text(encoding='utf-8'))
+        lock_path = Path(__file__).with_name('package-lock.json')
+        dependencias = {**pkg.get('dependencies', {}), **pkg.get('devDependencies', {})}
+        en_package = 'expo-notifications' in dependencias
+        en_plugins = '"expo-notifications"' in APP_JSON_SRC
+        self.assertEqual(
+            en_package, en_plugins,
+            'app.json declara el complemento expo-notifications pero package.json no lo '
+            'lista como dependencia, o al reves. Esa discrepancia es exactamente la que '
+            'rompio dos compilaciones el 13 de noviembre.')
+        if en_package and lock_path.exists():
+            lock = json.loads(lock_path.read_text(encoding='utf-8'))
+            self.assertIn(
+                'node_modules/expo-notifications', lock.get('packages', {}),
+                'la dependencia esta en package.json pero no en el lockfile: la nube '
+                'instala desde el lockfile y la compilacion fallara')
 
 
 class TestAnnualRentalPricesJobBugFix(unittest.TestCase):
@@ -1919,35 +2028,58 @@ class TestCampaignReadAuthorization(unittest.TestCase):
     # ── behavioural: run the real extracted helper ──────────────────
 
     def _helper(self):
+        # 3 DIC 2026 — el predicado de administracion deja de ser
+        # `user.role == 'admin'` y pasa a ser la lista nominal. Se inyecta
+        # la funcion REAL de main, no una imitacion: asi esta prueba mide
+        # la regla de verdad y no una copia que podria quedarse atras.
+        import main as _m
         ns = {
             'HTTPException': type('HTTPException', (Exception,),
                                   {'__init__': lambda s, c, d='': (setattr(s, 'code', c),
                                                                    setattr(s, 'detail', d), None)[-1]}),
             '_same_email': lambda a, b: (a or '').strip().lower() == (b or '').strip().lower(),
+            '_es_administrador': _m._es_administrador,
             'User': object, 'AdCampaign': object,
         }
         exec(compile(_src_of(_function('_require_campaign_read_access')), '<main.py>', 'exec'), ns)
         return ns
 
     def test_owner_is_allowed_and_stranger_is_rejected(self):
+        import os
         ns = self._helper()
         fn = ns['_require_campaign_read_access']
 
         class U:
-            def __init__(self, email, role='marketer'):
-                self.email, self.role = email, role
+            def __init__(self, email, role='marketer', uid=1):
+                self.email, self.role, self.id = email, role, uid
 
         class C:
             advertiser_email = 'dueno@empresa.cl'
 
         fn(U('dueno@empresa.cl'), C())            # owner — must not raise
         fn(U('DUENO@Empresa.CL'), C())            # same owner, different case
-        fn(U('cualquiera@otra.cl', 'admin'), C())  # admin — allowed
 
-        with self.assertRaises(ns['HTTPException']):
-            fn(U('intruso@otra.cl'), C())          # different customer
-        with self.assertRaises(ns['HTTPException']):
-            fn(None, C())                          # no session
+        previo = os.environ.pop('PREFY_ADMIN_ACCOUNTS', None)
+        try:
+            # EL ESCAPE POR ROL YA NO EXISTE. Esta linea afirmaba que un
+            # `role='admin'` bastaba para leer la campana de cualquier
+            # cliente —presupuesto, gasto y audiencia—, y ese rol llega del
+            # TOKEN. Ahora se exige estar en la lista nominal.
+            with self.assertRaises(ns['HTTPException']):
+                fn(U('cualquiera@otra.cl', 'admin', 99), C())
+
+            os.environ['PREFY_ADMIN_ACCOUNTS'] = '99:cualquiera@otra.cl'
+            fn(U('cualquiera@otra.cl', 'voter', 99), C())   # nombrada — permitida
+
+            with self.assertRaises(ns['HTTPException']):
+                fn(U('intruso@otra.cl'), C())      # different customer
+            with self.assertRaises(ns['HTTPException']):
+                fn(None, C())                      # no session
+        finally:
+            if previo is None:
+                os.environ.pop('PREFY_ADMIN_ACCOUNTS', None)
+            else:
+                os.environ['PREFY_ADMIN_ACCOUNTS'] = previo
 
     def test_marketer_portal_sends_the_token_on_every_campaign_call(self):
         """Server-side gating without updating the portal would break the

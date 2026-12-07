@@ -124,7 +124,25 @@ assertTrue(/switchTab\(\s*['"]login['"]\s*\)/.test(voter), "voter_portal.html's 
   ["Prefy.setContext('organizer.logout'", 'organizer logout GOODBYE'],
 ].forEach(([needle, label]) => assertTrue(organizer.includes(needle), `preferendum_organizer.html wires ${label}`));
 // Bootstrap: an unauthenticated visit previously had NO context at all.
-assertTrue(/if\s*\(token\)\s*showApp\(\);\s*else\s+if\s*\(window\.Prefy\)\s*Prefy\.setContext\(\s*['"]organizer\.auth\.login['"]\s*\)/.test(organizer), 'preferendum_organizer.html sets a context for the default unauthenticated landing screen');
+//
+// 3 DIC 2026 — esta asercion fijaba la FORMA exacta de aquellas dos
+// lineas (`if (token) showApp(); else if (window.Prefy) ...`). El arranque
+// se reescribio para que la sesion heredada del portal de Preferendum se
+// VALIDE contra el servidor antes de darla por buena, asi que la forma
+// cambio y la prueba se puso roja sin que la conducta se perdiera. Lo que
+// hay que garantizar -que una visita sin sesion utilizable reciba su
+// contexto- sigue igual, y ahora cubre un caso mas: el token caducado.
+const arranque = (organizer.match(/\(async function arrancar\(\)[\s\S]*?\n\}\)\(\);/) || [''])[0];
+assertTrue(arranque.length > 0,
+  'preferendum_organizer.html conserva un arranque explicito');
+assertTrue(/Prefy\.setContext\(\s*['"]organizer\.auth\.login['"]\s*\)/.test(arranque),
+  'preferendum_organizer.html sets a context for the default unauthenticated landing screen');
+assertTrue(/showApp\(/.test(arranque),
+  'el arranque abre el panel cuando SI hay sesion utilizable');
+// Y la mitad nueva: un token que el servidor no reconoce no deja la
+// pantalla a medias, cae al formulario con su contexto.
+assertTrue((arranque.match(/Prefy\.setContext\(\s*['"]organizer\.auth\.login['"]\s*\)/g) || []).length >= 2,
+  'un token invalido o caducado tambien recibe el contexto de inicio de sesion');
 
 // El portal mostraba SOLO el saldo real, asi que tras recibir creditos de
 // demostracion la pantalla decia 0 y parecia que no habia saldo. Y no decia

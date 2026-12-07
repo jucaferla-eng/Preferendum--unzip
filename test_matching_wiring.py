@@ -400,11 +400,51 @@ class TestNoWeakerPathRemains(unittest.TestCase):
 class TestPersistence(unittest.TestCase):
 
     def test_consultation_creation_persists_shared_vocabulary(self):
-        """All three creation paths must store the same targeting fields."""
-        self.assertEqual(SRC.count("target_professions=getattr(data"), 3)
-        self.assertEqual(SRC.count("is_closed_list=bool(getattr(data"), 3)
-        self.assertEqual(SRC.count("income_min_usd=getattr(data"), 3,
-                         '/organizer/consultations used to drop income targeting')
+        """EVERY creation path must store the same targeting fields.
+
+        3 DEC 2026 — this used to assert `SRC.count(...) == 3`, one per
+        creation path. It counted TEXT, not conduct, and that made it
+        brittle in both directions: consolidating two paths into one turned
+        it red with nothing broken, and a path that stored the fields under
+        a different spelling would have slipped through.
+
+        `/organizers/debates` now delegates to `/organizer/consultations`
+        instead of duplicating the whole constructor, so there are two
+        constructions left, not three. The property being protected is
+        unchanged and is now checked directly: any Debate() built from a
+        DebateCreate payload carries the full shared vocabulary. A fourth
+        path that dropped a field would fail here too.
+        """
+        vocabulario = {
+            'target_professions', 'target_cargos', 'target_company_sizes',
+            'target_se_tiers', 'min_per_capita_usd', 'is_closed_list',
+            'results_visibility', 'income_min_usd', 'income_max_usd',
+        }
+        construcciones = []
+        for nodo in ast.walk(TREE):
+            if not (isinstance(nodo, ast.Call) and isinstance(nodo.func, ast.Name)
+                    and nodo.func.id == 'Debate'):
+                continue
+            claves = {k.arg for k in nodo.keywords}
+            # Solo las que nacen de una peticion. Las consultas de ejemplo
+            # que se siembran al arrancar se construyen con literales y no
+            # tienen a quien segmentar.
+            if 'options' not in claves:
+                continue
+            fuente_opciones = ast.dump(
+                next(k.value for k in nodo.keywords if k.arg == 'options'))
+            if 'data' not in fuente_opciones:
+                continue
+            construcciones.append((nodo.lineno, claves))
+
+        self.assertGreaterEqual(len(construcciones), 2,
+                                'no se encontraron las rutas de creacion de consultas')
+        for linea, claves in construcciones:
+            faltan = vocabulario - claves
+            self.assertFalse(
+                faltan,
+                f'la consulta construida en main.py:{linea} pierde '
+                f'{sorted(faltan)}')
 
     def test_campaign_creation_persists_income_and_frequency(self):
         fn = ROUTES.get(('post', '/advertiser/campaigns'))
